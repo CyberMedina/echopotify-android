@@ -350,6 +350,12 @@ public class MobileLibrespotEngine {
 
     public synchronized void setBitrate(int bitrateKbps, boolean immediate) {
         int normalized = normalizeBitrate(bitrateKbps);
+        if (oauthInProgress) {
+            activeBitrateKbps = normalized;
+            pendingBitrateKbps = 0;
+            recordDiag("INFO", "Bitrate update (" + normalized + "k) deferred while OAuth is in progress");
+            return;
+        }
         if (!isRunning()) {
             activeBitrateKbps = normalized;
             pendingBitrateKbps = 0;
@@ -657,6 +663,7 @@ public class MobileLibrespotEngine {
                     if (authed && desiredRunning) {
                         Log.i(TAG, "OAuth bootstrap succeeded! Launching native PCM engine...");
                         recordDiag("INFO", "OAuth bootstrap succeeded; launching PCM engine");
+                        MainActivity.dismissInAppOAuthDialog();
                         consecutiveRestarts = 0;
                         launchProcessLocked(activeBitrateKbps);
                         bringAppToForeground();
@@ -685,6 +692,13 @@ public class MobileLibrespotEngine {
     }
 
     private void openAuthUrlInBrowser(String url) {
+        if (MainActivity.showInAppOAuthDialog(url, this)) {
+            return;
+        }
+        openAuthUrlExternally(url);
+    }
+
+    void openAuthUrlExternally(String url) {
         mainHandler.post(() -> {
             android.net.Uri uri = android.net.Uri.parse(url);
             // Prefer Chrome when installed: Samsung Internet often stalls on Spotify OAuth -> 127.0.0.1 redirects.

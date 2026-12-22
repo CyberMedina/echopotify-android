@@ -24,12 +24,15 @@ import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -73,6 +76,155 @@ public class MainActivity extends BridgeActivity {
     private boolean volumeReceiverRegistered = false;
     private volatile int lastPushedVolumePct = -1;
     private volatile long lastAppVolumeSetMs = 0L;
+    private android.app.Dialog oauthDialog;
+    private WebView oauthWebView;
+
+    public static boolean showInAppOAuthDialog(final String url, final MobileLibrespotEngine engine) {
+        final MainActivity act = activeInstance.get();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return false;
+        act.runOnUiThread(() -> {
+            if (act.isFinishing() || act.isDestroyed()) return;
+            act.dismissOAuthDialogInternal();
+            try {
+                android.app.Dialog dialog = new android.app.Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                android.widget.LinearLayout root = new android.widget.LinearLayout(act);
+                root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                root.setBackgroundColor(0xFF121212);
+
+                float dp = act.getResources().getDisplayMetrics().density;
+                android.widget.LinearLayout header = new android.widget.LinearLayout(act);
+                header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                header.setBackgroundColor(0xFF181818);
+                int padH = (int) (14 * dp);
+                int padV = (int) (10 * dp);
+                header.setPadding(padH, (int) (36 * dp), padH, padV);
+
+                android.widget.TextView title = new android.widget.TextView(act);
+                title.setText("Autorizar audio nativo (Spotify)");
+                title.setTextColor(0xFFFFFFFF);
+                title.setTextSize(15f);
+                title.setLayoutParams(new android.widget.LinearLayout.LayoutParams(
+                    0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ));
+                header.addView(title);
+
+                android.widget.TextView chromeBtn = new android.widget.TextView(act);
+                chromeBtn.setText("Chrome");
+                chromeBtn.setTextColor(0xFF1DB954);
+                chromeBtn.setTextSize(14f);
+                chromeBtn.setPadding((int) (10 * dp), (int) (6 * dp), (int) (14 * dp), (int) (6 * dp));
+                chromeBtn.setOnClickListener(v -> {
+                    if (engine != null) {
+                        engine.recordDiag("INFO", "[OAuth WebView] User tapped external Chrome fallback");
+                        engine.openAuthUrlExternally(url);
+                    }
+                    act.dismissOAuthDialogInternal();
+                });
+                header.addView(chromeBtn);
+
+                android.widget.TextView closeBtn = new android.widget.TextView(act);
+                closeBtn.setText("✕");
+                closeBtn.setTextColor(0xFFCCCCCC);
+                closeBtn.setTextSize(18f);
+                closeBtn.setPadding((int) (8 * dp), (int) (4 * dp), (int) (4 * dp), (int) (4 * dp));
+                closeBtn.setOnClickListener(v -> {
+                    if (engine != null) engine.recordDiag("INFO", "[OAuth WebView] User dismissed OAuth dialog");
+                    act.dismissOAuthDialogInternal();
+                });
+                header.addView(closeBtn);
+                root.addView(header, new android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                ));
+
+                WebView wv = new WebView(act);
+                WebSettings ws = wv.getSettings();
+                ws.setJavaScriptEnabled(true);
+                ws.setDomStorageEnabled(true);
+                ws.setDatabaseEnabled(true);
+                ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                ws.setSupportMultipleWindows(false);
+                CookieManager cm = CookieManager.getInstance();
+                cm.setAcceptCookie(true);
+                cm.setAcceptThirdPartyCookies(wv, true);
+
+                wv.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                        String u = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
+                        if (u.startsWith("http://127.0.0.1:8898/")) {
+                            if (engine != null) engine.recordDiag("INFO", "[OAuth WebView] Redirecting to 127.0.0.1:8898 callback");
+                            return false;
+                        }
+                        return false;
+                    }
+
+                    @Override
+                    public void onPageStarted(WebView view, String pageUrl, android.graphics.Bitmap favicon) {
+                        if (pageUrl != null && pageUrl.startsWith("http://127.0.0.1:8898/")) {
+                            if (engine != null) engine.recordDiag("INFO", "[OAuth WebView] Callback page started on 127.0.0.1:8898");
+                        }
+                    }
+
+                    @Override
+                    public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                        if (request != null && request.isForMainFrame() && engine != null) {
+                            String u = request.getUrl() != null ? request.getUrl().toString() : "";
+                            String desc = (error != null && error.getDescription() != null) ? error.getDescription().toString() : "unknown";
+                            int code = error != null ? error.getErrorCode() : 0;
+                            engine.recordDiag("ERR", "[OAuth WebView] Load error (" + code + ") " + desc + " url=" + (u.length() > 80 ? u.substring(0, 80) : u));
+                        }
+                    }
+                });
+
+                root.addView(wv, new android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                ));
+
+                dialog.setContentView(root);
+                dialog.setCancelable(true);
+                dialog.setOnDismissListener(d -> {
+                    if (act.oauthWebView != null) {
+                        try { act.oauthWebView.destroy(); } catch (Exception ignored) { }
+                        act.oauthWebView = null;
+                    }
+                    act.oauthDialog = null;
+                });
+
+                act.oauthDialog = dialog;
+                act.oauthWebView = wv;
+                dialog.show();
+                wv.loadUrl(url);
+                if (engine != null) engine.recordDiag("INFO", "[OAuth WebView] Opened in-app Spotify OAuth dialog");
+            } catch (Exception e) {
+                if (engine != null) {
+                    engine.recordDiag("ERR", "[OAuth WebView] Failed to open dialog: " + e.getMessage());
+                    engine.openAuthUrlExternally(url);
+                }
+            }
+        });
+        return true;
+    }
+
+    public static void dismissInAppOAuthDialog() {
+        final MainActivity act = activeInstance.get();
+        if (act == null) return;
+        act.runOnUiThread(act::dismissOAuthDialogInternal);
+    }
+
+    private void dismissOAuthDialogInternal() {
+        if (oauthDialog != null) {
+            try {
+                if (oauthDialog.isShowing()) oauthDialog.dismiss();
+            } catch (Exception ignored) { }
+            oauthDialog = null;
+        }
+        if (oauthWebView != null) {
+            try { oauthWebView.destroy(); } catch (Exception ignored) { }
+            oauthWebView = null;
+        }
+    }
 
     public static void dispatchNativeMediaAction(String action, double seekSec) {
         MainActivity act = activeInstance.get();
@@ -438,6 +590,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        dismissOAuthDialogInternal();
         unregisterVolumeReceiver();
         if (connectivityManager != null && networkCallback != null) {
             try {
