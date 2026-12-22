@@ -63,12 +63,26 @@ public class PlaybackNotificationService extends Service {
     private long curDurationMs = 0L;
     private long curPositionMs = 0L;
 
+    private void handleMediaControl(String action, long seekMs) {
+        if (MainActivity.isActivityInForeground()) {
+            MainActivity.dispatchNativeMediaAction(action, seekMs >= 0L ? (seekMs / 1000.0) : -1);
+            return;
+        }
+        if ("toggle_like".equals(action)) {
+            MainActivity.dispatchNativeMediaAction(action, -1);
+            return;
+        }
+        try {
+            MobileLibrespotEngine.getInstance(this).handleNotificationControl(action, seekMs);
+        } catch (Exception ignored) { }
+    }
+
     private final BroadcastReceiver becomingNoisyReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction()) && curPlaying) {
                 android.util.Log.i("SpotiEchoMedia", "Audio becoming noisy (headphones/BT disconnected) -> pausing");
-                MainActivity.dispatchNativeMediaAction("pause", -1);
+                handleMediaControl("pause", -1L);
             }
         }
     };
@@ -83,33 +97,33 @@ public class PlaybackNotificationService extends Service {
         mediaSession.setCallback(new MediaSessionCompat.Callback() {
             @Override
             public void onPlay() {
-                MainActivity.dispatchNativeMediaAction("play", -1);
+                handleMediaControl("play", -1L);
             }
 
             @Override
             public void onPause() {
-                MainActivity.dispatchNativeMediaAction("pause", -1);
+                handleMediaControl("pause", -1L);
             }
 
             @Override
             public void onSkipToNext() {
-                MainActivity.dispatchNativeMediaAction("next", -1);
+                handleMediaControl("next", -1L);
             }
 
             @Override
             public void onSkipToPrevious() {
-                MainActivity.dispatchNativeMediaAction("prev", -1);
+                handleMediaControl("prev", -1L);
             }
 
             @Override
             public void onSeekTo(long posMs) {
-                MainActivity.dispatchNativeMediaAction("seek", posMs / 1000.0);
+                handleMediaControl("seek", posMs);
             }
 
             @Override
             public void onCustomAction(String action, Bundle extras) {
                 if (ACTION_TOGGLE_LIKE.equals(action)) {
-                    MainActivity.dispatchNativeMediaAction("toggle_like", -1);
+                    handleMediaControl("toggle_like", -1L);
                 }
             }
         });
@@ -188,19 +202,19 @@ public class PlaybackNotificationService extends Service {
         String action = intent.getAction();
 
         if (ACTION_PREV.equals(action)) {
-            MainActivity.dispatchNativeMediaAction("prev", -1);
+            handleMediaControl("prev", -1L);
             return START_STICKY;
         }
         if (ACTION_PLAY_PAUSE.equals(action)) {
-            MainActivity.dispatchNativeMediaAction(curPlaying ? "pause" : "play", -1);
+            handleMediaControl(curPlaying ? "pause" : "play", -1L);
             return START_STICKY;
         }
         if (ACTION_NEXT.equals(action)) {
-            MainActivity.dispatchNativeMediaAction("next", -1);
+            handleMediaControl("next", -1L);
             return START_STICKY;
         }
         if (ACTION_TOGGLE_LIKE.equals(action)) {
-            MainActivity.dispatchNativeMediaAction("toggle_like", -1);
+            handleMediaControl("toggle_like", -1L);
             return START_STICKY;
         }
 

@@ -573,7 +573,75 @@ public class MobileLibrespotEngine {
         }, 1200L);
     }
 
+    public void handleNotificationControl(String action, long seekMs) {
+        if (action == null) return;
+        Log.i(TAG, "Direct native notification control: " + action + " seekMs=" + seekMs + " spircReady=" + spircReady);
+        if ("pause".equals(action)) {
+            long pos = computeCurrentPositionMs();
+            explicitlyPaused = true;
+            isTrackPlaying = false;
+            isTrackLoading = false;
+            pendingReplayCmd = "";
+            pendingReplaySavedAtMs = 0L;
+            pauseAndFlushAudio();
+            if (isSpircReady()) {
+                sendCommand("PAUSE");
+            }
+            syncNativeNotificationFromEngine(false, pos);
+            return;
+        }
+        if ("play".equals(action)) {
+            explicitlyPaused = false;
+            long pos = computeCurrentPositionMs();
+            String tid = currentTrackId == null ? "" : currentTrackId.trim();
+            if (isSpircReady()) {
+                if (!sendCommand("PLAY") && !tid.isEmpty()) {
+                    String trackUri = tid.startsWith("spotify:track:") ? tid : ("spotify:track:" + tid);
+                    sendCommand("LOAD_TRACKS|" + trackUri + "|" + pos);
+                }
+            } else {
+                if (!tid.isEmpty()) {
+                    String trackUri = tid.startsWith("spotify:track:") ? tid : ("spotify:track:" + tid);
+                    String cmd = "LOAD_TRACKS|" + trackUri + "|" + pos;
+                    if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_CONTEXT|")) {
+                        String[] p = lastLoadCmd.split("\\|", -1);
+                        if (p.length >= 2 && !p[1].isEmpty()) {
+                            String shuf = p.length >= 5 ? p[4] : "";
+                            cmd = "LOAD_CONTEXT|" + p[1] + "|" + trackUri + "|" + pos + "|" + shuf;
+                        }
+                    } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_TRACKS|")) {
+                        String[] p = lastLoadCmd.split("\\|", -1);
+                        if (p.length >= 2 && p[1].startsWith(trackUri)) {
+                            cmd = "LOAD_TRACKS|" + p[1] + "|" + pos;
+                        }
+                    }
+                    pendingReplayCmd = cmd;
+                    pendingReplaySavedAtMs = SystemClock.elapsedRealtime();
+                }
+                desiredRunning = true;
+                onNetworkRestored();
+            }
+            return;
+        }
+        if ("next".equals(action)) {
+            explicitlyPaused = false;
+            if (isSpircReady()) sendCommand("NEXT");
+            return;
+        }
+        if ("prev".equals(action)) {
+            explicitlyPaused = false;
+            if (isSpircReady()) sendCommand("PREV");
+            return;
+        }
+        if ("seek".equals(action) && seekMs >= 0L) {
+            if (isSpircReady()) sendCommand("SEEK|" + seekMs);
+        }
+    }
+
     private void stopInternalLocked(boolean notify) {
+        if (isTrackPlaying) {
+            syncNativeNotificationFromEngine(false, computeCurrentPositionMs());
+        }
         running = false;
         spircReady = false;
         isTrackPlaying = false;
@@ -1387,10 +1455,17 @@ public class MobileLibrespotEngine {
                             engine.recordDiag("ERR", "track_unavailable: " + trk);
                             engine.emitNativeErrorEvent("track_unavailable", "Track unavailable: " + trk);
                         } else if ("session_disconnected".equals(evt)) {
+                            long posAtDrop = engine.computeCurrentPositionMs();
                             engine.spircReady = false;
                             engine.recordDiag("WARN", "session_disconnected (lastLoad=" + engine.lastLoadCmd + ")");
                             engine.emitNativeErrorEvent("session_disconnected", "Librespot session disconnected");
                             engine.savePendingResumeIfPlaying("session_disconnected");
+                            if (engine.isTrackPlaying) {
+                                engine.isTrackPlaying = false;
+                                engine.isTrackLoading = false;
+                                engine.pauseAndFlushAudio();
+                                engine.syncNativeNotificationFromEngine(false, posAtDrop);
+                            }
                             engine.scheduleFastReconnectIfOnline();
                         } else if ("shuffle_changed".equals(evt) || "repeat_changed".equals(evt)) {
                             engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, 0L,
@@ -1412,11 +1487,18 @@ public class MobileLibrespotEngine {
                     } else if (line.contains("Connection to server closed")
                             || line.contains("Spirc shut down unexpectedly")
                             || line.contains("No address associated with hostname")) {
+                        long posAtDrop = engine.computeCurrentPositionMs();
                         engine.recordDiag("WARN", line);
                         engine.emitNativeErrorEvent("connection_lost", line);
                         engine.spircReady = false;
                         engine.savePendingResumeIfPlaying("connection_lost");
                         if (line.contains("Spirc shut down unexpectedly") || line.contains("Connection to server closed")) {
+                            if (engine.isTrackPlaying) {
+                                engine.isTrackPlaying = false;
+                                engine.isTrackLoading = false;
+                                engine.pauseAndFlushAudio();
+                                engine.syncNativeNotificationFromEngine(false, posAtDrop);
+                            }
                             engine.scheduleFastReconnectIfOnline();
                         }
                     } else if (line.contains("active device is <>") || (line.contains("spirc") && line.contains("active device is") && !line.contains("unexpected"))) {

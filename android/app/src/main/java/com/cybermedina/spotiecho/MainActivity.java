@@ -51,6 +51,12 @@ import java.util.Locale;
 public class MainActivity extends BridgeActivity {
 
     private static WeakReference<MainActivity> activeInstance = new WeakReference<>(null);
+    private static volatile boolean activityInForeground = false;
+
+    public static boolean isActivityInForeground() {
+        MainActivity act = activeInstance.get();
+        return activityInForeground && act != null && !act.isFinishing() && !act.isDestroyed();
+    }
 
     private volatile boolean webContentReady = false;
     private volatile boolean currentImmersive = false;
@@ -596,6 +602,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        activityInForeground = true;
         activeInstance = new WeakReference<>(this);
         applySystemBarsState();
         refreshNetworkState(true);
@@ -605,6 +612,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        activityInForeground = false;
         unregisterVolumeReceiver();
         super.onPause();
     }
