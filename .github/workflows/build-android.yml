@@ -1,0 +1,166 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "APK build variant (debug works without keystore secrets)"
+        required: true
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+      version_name:
+        description: "Optional versionName override (e.g. 1.3.0)"
+        required: false
+        default: ""
+      web_ref:
+        description: "Branch/tag of CyberMedina/echopotify to bundle"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API: 30
+    steps:
+      - name: Checkout echopotify-android (+ librespot submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Checkout CyberMedina/echopotify web assets
+        uses: actions/checkout@v4
+        with:
+          repository: CyberMedina/echopotify
+          ref: ${{ inputs.web_ref || 'main' }}
+          path: _web_repo
+
+      - name: Sync offline web bundle into Android assets
+        run: |
+          DEST="android/app/src/main/assets/spotiecho_bundle"
+          rm -rf "$DEST"
+          mkdir -p "$DEST/src"
+          cp _web_repo/index.html _web_repo/manifest.webmanifest _web_repo/sw.js "$DEST/"
+          cp -r _web_repo/src/css _web_repo/src/js _web_repo/src/assets "$DEST/src/"
+          rm -rf _web_repo
+
+      - name: Setup Node.js & install Capacitor dependencies
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/librespot
+
+      - name: Build librespot (ARM64) with Android NDK
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          if [ -z "$NDK_ROOT" ] || [ ! -d "$NDK_ROOT" ]; then
+            NDK_ROOT=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)
+          fi
+          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK toolchain: $TOOLCHAIN"
+
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang"
+
+          cd native/librespot
+          cargo build --release \
+            --target aarch64-linux-android \
+            --no-default-features \
+            --features "rustls-tls-webpki-roots,with-libmdns"
+
+          BIN="target/aarch64-linux-android/release/librespot"
+          "$TOOLCHAIN/llvm-strip" "$BIN"
+
+          DEST="../../android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$DEST"
+          cp -f "$BIN" "$DEST/liblibrespot.so"
+          ls -lh "$DEST/liblibrespot.so"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve version & build APK
+        id: build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ -n "${{ inputs.version_name }}" ]; then
+            VER_NAME="${{ inputs.version_name }}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VER_NAME="$TAG_VER"
+          else
+            VER_NAME="dev-${GITHUB_RUN_NUMBER}"
+          fi
+          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+
+          WANT_RELEASE="false"
+          if [ "${{ inputs.build_type }}" = "release" ] || [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ -n "$KEYSTORE_BASE64" ]; then
+              echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+              export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+              WANT_RELEASE="true"
+            else
+              echo "::warning::KEYSTORE_BASE64 secret not set; falling back to debug-signed APK."
+            fi
+          fi
+
+          cd android
+          chmod +x gradlew
+          if [ "$WANT_RELEASE" = "true" ]; then
+            ./gradlew assembleRelease -PVERSION_CODE="$VER_CODE" -PVERSION_NAME="$VER_NAME"
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="SpotiEcho-${VER_NAME}-arm64-release.apk"
+          else
+            ./gradlew assembleDebug -PVERSION_CODE="$VER_CODE" -PVERSION_NAME="$VER_NAME"
+            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+            APK_NAME="SpotiEcho-${VER_NAME}-arm64-debug.apk"
+          fi
+
+          cp "$APK_SRC" "../$APK_NAME"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.apk_name }}
+          path: ${{ steps.build.outputs.apk_name }}
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.build.outputs.apk_name }}
+          generate_release_notes: true

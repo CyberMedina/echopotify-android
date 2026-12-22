@@ -1,0 +1,22 @@
+{
+  "appId": "com.cybermedina.spotiecho",
+  "appName": "SpotiEcho",
+  "webDir": "www",
+  "server": {
+    "url": "https://cybermedina.github.io/echopotify/",
+    "cleartext": true,
+    "allowNavigation": [
+      "cybermedina.github.io",
+      "accounts.spotify.com",
+      "*.spotify.com",
+      "*.scdn.co",
+      "accounts.google.com",
+      "*.google.com",
+      "spotiecho-artwork.medinajhonatan02.workers.dev"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#121212"
+  }
+}

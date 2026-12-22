@@ -1,0 +1,1124 @@
+package com.cybermedina.spotiecho;
+
+import android.content.Context;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileWriter;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Native ARM64 librespot audio engine for SpotiEcho Mobile APK.
+ *
+ * Streams Spotify Ogg Vorbis audio via "--backend pipe" (S16LE, 44.1 kHz, stereo)
+ * directly into Android's AudioTrack, enabling:
+ *  - Adaptive bitrate (96 kbps on 4G/metered cellular, 160/320 kbps on Wi-Fi)
+ *  - Local encrypted audio disk cache (--cache-size-limit 400M -> 0 MB on replay)
+ *  - True native background playback & AudioFocus handling independent of WebView sleep
+ */
+public class MobileLibrespotEngine {
+
+    private static final String TAG = "SpotiEchoAudio";
+    public static final String DEVICE_NAME = "SpotiEcho (App)";
+
+    private static final int SAMPLE_RATE = 44100;
+    private static final long BYTES_PER_SEC = 176400L; // 44100 Hz * 2 ch * 2 bytes
+    private static final String CACHE_SIZE_LIMIT = "400M";
+
+    private static volatile MobileLibrespotEngine instance;
+
+    private final Context appContext;
+    private final AudioManager audioManager;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final File cacheDir;
+
+    private Process process;
+    private java.io.BufferedWriter stdinWriter;
+    private final Object stdinLock = new Object();
+    private Thread pcmThread;
+    private Thread logThread;
+    private AudioTrack audioTrack;
+    private AudioFocusRequest audioFocusRequest;
+
+    volatile boolean running = false;
+    volatile boolean spircReady = false;
+    volatile boolean desiredRunning = false;
+    volatile String pendingReplayCmd = "";
+    volatile long lastLoadCmdAtMs = 0L;
+    volatile String lastLoadCmd = "";
+    volatile long pausedByFocusLossAtMs = 0L;
+    volatile String lastStatus = "stopped";
+    volatile int activeBitrateKbps = 96;
+    volatile int pendingBitrateKbps = 0;
+    volatile int audioTrackBufBytes = 32768;
+
+    private volatile String lastAccessToken = "";
+    private volatile boolean hasAudioFocus = false;
+    private volatile boolean isDucked = false;
+    private volatile boolean pausedByTransientFocusLoss = false;
+    private volatile int consecutiveRestarts = 0;
+    private volatile boolean oauthInProgress = false;
+    private volatile boolean credentialsVerified = false;
+
+    // Hardware-synced PCM playback clock state
+    volatile String currentTrackId = "";
+    volatile String currentTrackName = "";
+    volatile String currentTrackArtist = "";
+    volatile String currentTrackAlbum = "";
+    volatile String currentTrackCover = "";
+    volatile long currentDurationMs = 0L;
+    volatile long basePositionMs = 0L;
+    volatile long pcmBytesSinceBase = 0L;
+    volatile long lastPcmWriteRealtimeMs = 0L;
+    volatile boolean isTrackLoading = false;
+    volatile boolean isTrackPlaying = false;
+    volatile boolean explicitlyPaused = false;
+    volatile long seekMuteUntilRealtimeMs = 0L;
+
+    public interface EngineListener {
+        void onStatusChanged(String statusJson);
+        void onPlayerEvent(String eventJson);
+    }
+
+    private volatile EngineListener listener;
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
+        switch (focusChange) {
+            case AudioManager.AUDIOFOCUS_LOSS:
+                Log.i(TAG, "AudioFocus LOSS -> pausing");
+                hasAudioFocus = false;
+                isDucked = false;
+                pausedByTransientFocusLoss = false;
+                explicitlyPaused = true;
+                isTrackPlaying = false;
+                pauseAndFlushAudio();
+                MainActivity.dispatchNativeMediaAction("pause", -1);
+                break;
+
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                Log.i(TAG, "AudioFocus LOSS_TRANSIENT -> pausing temporarily");
+                hasAudioFocus = false;
+                isDucked = false;
+                if (isTrackPlaying) {
+                    pausedByTransientFocusLoss = true;
+                    pausedByFocusLossAtMs = SystemClock.elapsedRealtime();
+                    explicitlyPaused = true;
+                    isTrackPlaying = false;
+                    pauseAndFlushAudio();
+                    MainActivity.dispatchNativeMediaAction("pause", -1);
+                }
+                break;
+
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                Log.i(TAG, "AudioFocus LOSS_TRANSIENT_CAN_DUCK -> ducking");
+                isDucked = true;
+                applyAudioTrackGain(0.22f);
+                break;
+
+            case AudioManager.AUDIOFOCUS_GAIN:
+                Log.i(TAG, "AudioFocus GAIN");
+                hasAudioFocus = true;
+                isDucked = false;
+                applyAudioTrackGain(1.0f);
+                if (pausedByTransientFocusLoss) {
+                    long lossDurMs = SystemClock.elapsedRealtime() - pausedByFocusLossAtMs;
+                    pausedByTransientFocusLoss = false;
+                    pausedByFocusLossAtMs = 0L;
+                    // Only auto-resume short interruptions (<25s, e.g. notification/voice note).
+                    // After long calls (e.g. WhatsApp), let the user press Play cleanly.
+                    if (lossDurMs < 25_000L && spircReady) {
+                        MainActivity.dispatchNativeMediaAction("play", -1);
+                    } else {
+                        Log.i(TAG, "Skipping auto-resume after long focus loss (" + lossDurMs + "ms, spircReady=" + spircReady + ")");
+                    }
+                }
+                break;
+
+            default:
+                break;
+        }
+    };
+
+    public static MobileLibrespotEngine getInstance(Context context) {
+        if (instance == null) {
+            synchronized (MobileLibrespotEngine.class) {
+                if (instance == null) {
+                    instance = new MobileLibrespotEngine(context.getApplicationContext());
+                }
+            }
+        }
+        return instance;
+    }
+
+    private MobileLibrespotEngine(Context context) {
+        this.appContext = context.getApplicationContext();
+        this.audioManager = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+        this.cacheDir = new File(appContext.getFilesDir(), "librespot-cache");
+        if (!this.cacheDir.exists()) {
+            this.cacheDir.mkdirs();
+        }
+    }
+
+    public void setListener(EngineListener listener) {
+        this.listener = listener;
+    }
+
+    public static int normalizeBitrate(int kbps) {
+        if (kbps <= 112) return 96;
+        if (kbps <= 240) return 160;
+        return 320;
+    }
+
+    public boolean isBinaryAvailable() {
+        File bin = new File(appContext.getApplicationInfo().nativeLibraryDir, "liblibrespot.so");
+        return bin.exists() && bin.length() > 100_000;
+    }
+
+    public synchronized boolean isRunning() {
+        return running && process != null;
+    }
+
+    public String getStatus() {
+        return lastStatus;
+    }
+
+    public int getActiveBitrateKbps() {
+        return activeBitrateKbps;
+    }
+
+    public void notifyTrackLoading(String trackId) {
+        if (trackId != null && !trackId.isEmpty()) {
+            currentTrackId = trackId;
+        }
+        isTrackLoading = true;
+        isTrackPlaying = false;
+        basePositionMs = 0L;
+        pcmBytesSinceBase = 0L;
+        lastPcmWriteRealtimeMs = 0L;
+    }
+
+    /** Called from JS when user initiates a seek (before Spotify cloud confirms). */
+    public void notifyTrackSeeked(long posMs) {
+        basePositionMs = Math.max(0L, posMs);
+        pcmBytesSinceBase = 0L;
+        lastPcmWriteRealtimeMs = 0L;
+        // Gate stale pre-seek PCM from the pipe until librespot emits __EVT__:seeked (1.8s failsafe)
+        seekMuteUntilRealtimeMs = SystemClock.elapsedRealtime() + 1800L;
+        pauseAndFlushAudio();
+    }
+
+    /** Called from LogPump when librespot confirms seek completed (__EVT__:seeked). */
+    void onEngineSeekConfirmed(long posMs) {
+        basePositionMs = Math.max(0L, posMs);
+        pcmBytesSinceBase = 0L;
+        lastPcmWriteRealtimeMs = SystemClock.elapsedRealtime();
+        seekMuteUntilRealtimeMs = 0L;
+        isTrackLoading = false;
+        pauseAndFlushAudio();
+        if (!explicitlyPaused) {
+            isTrackPlaying = true;
+            ensureAudioPlaying();
+        }
+    }
+
+    public synchronized void start(String accessToken, int bitrateKbps) {
+        int normalized = normalizeBitrate(bitrateKbps);
+        if (accessToken != null && !accessToken.trim().isEmpty()) {
+            this.lastAccessToken = accessToken.trim();
+        }
+        this.desiredRunning = true;
+        this.consecutiveRestarts = 0;
+
+        if (isRunning()) {
+            if (normalized != activeBitrateKbps) {
+                setBitrate(normalized, !isTrackPlaying);
+            }
+            return;
+        }
+        this.pendingBitrateKbps = 0;
+        launchProcessLocked(normalized);
+    }
+
+    public synchronized void setBitrate(int bitrateKbps, boolean immediate) {
+        int normalized = normalizeBitrate(bitrateKbps);
+        if (!isRunning()) {
+            activeBitrateKbps = normalized;
+            pendingBitrateKbps = 0;
+            emitStatus();
+            return;
+        }
+        if (normalized == activeBitrateKbps) {
+            pendingBitrateKbps = 0;
+            emitStatus();
+            return;
+        }
+        if (immediate || !isTrackPlaying) {
+            Log.i(TAG, "Switching bitrate immediately: " + activeBitrateKbps + " -> " + normalized + " kbps");
+            pendingBitrateKbps = 0;
+            stopInternalLocked(false);
+            launchProcessLocked(normalized);
+        } else {
+            Log.i(TAG, "Deferring bitrate switch until pause/idle: " + activeBitrateKbps + " -> " + normalized + " kbps");
+            pendingBitrateKbps = normalized;
+            emitStatus();
+        }
+    }
+
+    public synchronized void onNetworkRestored() {
+        if (!desiredRunning) return;
+        consecutiveRestarts = 0;
+        if (!isRunning() || (!spircReady && !oauthInProgress)) {
+            Log.i(TAG, "Network restored (running=" + isRunning() + ", spircReady=" + spircReady + ") -> fresh librespot start");
+            int target = pendingBitrateKbps > 0 ? pendingBitrateKbps : activeBitrateKbps;
+            pendingBitrateKbps = 0;
+            stopInternalLocked(false);
+            launchProcessLocked(target);
+        }
+    }
+
+    public synchronized void stop() {
+        desiredRunning = false;
+        pendingBitrateKbps = 0;
+        stopInternalLocked(true);
+    }
+
+    public boolean isSpircReady() {
+        return isRunning() && spircReady && !oauthInProgress;
+    }
+
+    public boolean sendCommand(String cmdLine) {
+        if (!isSpircReady() || cmdLine == null || cmdLine.trim().isEmpty()) {
+            return false;
+        }
+        String clean = cmdLine.replace("\r", "").replace("\n", "").trim();
+        if (clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|")) {
+            lastLoadCmd = clean;
+            lastLoadCmdAtMs = SystemClock.elapsedRealtime();
+        }
+        synchronized (stdinLock) {
+            if (stdinWriter == null) return false;
+            try {
+                stdinWriter.write(clean);
+                stdinWriter.newLine();
+                stdinWriter.flush();
+                Log.i(TAG, "[IPC -> librespot] " + (clean.length() > 96 ? clean.substring(0, 96) + "..." : clean));
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "IPC write failed: " + e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    private void stopInternalLocked(boolean notify) {
+        running = false;
+        spircReady = false;
+        isTrackPlaying = false;
+        isTrackLoading = false;
+        explicitlyPaused = false;
+        pausedByTransientFocusLoss = false;
+
+        synchronized (stdinLock) {
+            if (stdinWriter != null) {
+                try { stdinWriter.close(); } catch (Exception ignored) { }
+                stdinWriter = null;
+            }
+        }
+
+        Process p = process;
+        process = null;
+        if (p != null) {
+            try { p.destroy(); } catch (Exception ignored) { }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && p.isAlive()) {
+                    p.destroyForcibly();
+                }
+            } catch (Exception ignored) { }
+        }
+
+        AudioTrack at = audioTrack;
+        audioTrack = null;
+        if (at != null) {
+            try { at.setVolume(0.0f); } catch (Exception ignored) { }
+            try { at.pause(); } catch (Exception ignored) { }
+            try { at.flush(); } catch (Exception ignored) { }
+            try { at.release(); } catch (Exception ignored) { }
+        }
+
+        abandonAudioFocus();
+        lastStatus = "stopped";
+        if (notify) emitStatus();
+    }
+
+    private void launchProcessLocked(int bitrateKbps) {
+        File bin = new File(appContext.getApplicationInfo().nativeLibraryDir, "liblibrespot.so");
+        if (!bin.exists()) {
+            lastStatus = "error: binary not found";
+            Log.e(TAG, "librespot binary missing at " + bin.getAbsolutePath());
+            emitStatus();
+            return;
+        }
+
+        if (!cacheDir.exists()) {
+            cacheDir.mkdirs();
+        }
+        File credsFile = new File(cacheDir, "credentials.json");
+        boolean hasCachedCredentials = credsFile.exists() && credsFile.length() > 30;
+        if (!hasCachedCredentials) {
+            startOAuthBootstrapLocked(bitrateKbps);
+            return;
+        }
+
+        File onEventScript = new File(cacheDir, "onevent.sh");
+        try {
+            FileWriter fw = new FileWriter(onEventScript, false);
+            fw.write("#!/system/bin/sh\n");
+            fw.write("COVER=$(printf '%s' \"$COVERS\" | sed -n '1p' | tr '\\r\\n|' '   ')\n");
+            fw.write("ART=$(printf '%s' \"$ARTISTS\" | tr '\\r' ' ' | tr '\\n' '~' | sed 's/~$//; s/~/, /g' | tr '|' ' ')\n");
+            fw.write("NAME_C=$(printf '%s' \"$NAME\" | tr '\\r\\n|' '   ')\n");
+            fw.write("ALBUM_C=$(printf '%s' \"$ALBUM\" | tr '\\r\\n|' '   ')\n");
+            fw.write("echo \"__EVT__:${PLAYER_EVENT}|${TRACK_ID}|${POSITION_MS}|${DURATION_MS}|${NAME_C}|${ART}|${ALBUM_C}|${COVER}|${SHUFFLE}|${REPEAT}|${REPEAT_TRACK}\" >&2\n");
+            fw.close();
+            onEventScript.setExecutable(true);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed writing onevent.sh: " + e.getMessage());
+        }
+
+        activeBitrateKbps = normalizeBitrate(bitrateKbps);
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(bin.getAbsolutePath());
+        cmd.add("--name");             cmd.add(DEVICE_NAME);
+        cmd.add("--device-type");      cmd.add("smartphone");
+        cmd.add("--backend");          cmd.add("pipe");
+        cmd.add("--format");           cmd.add("S16");
+        cmd.add("--bitrate");          cmd.add(String.valueOf(activeBitrateKbps));
+        cmd.add("--cache");            cmd.add(cacheDir.getAbsolutePath());
+        cmd.add("--cache-size-limit"); cmd.add(CACHE_SIZE_LIMIT);
+        cmd.add("--initial-volume");   cmd.add("100");
+        cmd.add("--autoplay");         cmd.add("on");
+        cmd.add("--disable-discovery");
+        cmd.add("--onevent");          cmd.add("__STDERR__");
+
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(cacheDir);
+            pb.environment().put("HOME", appContext.getFilesDir().getAbsolutePath());
+            pb.environment().put("TMPDIR", cacheDir.getAbsolutePath());
+            pb.environment().put("TMP", cacheDir.getAbsolutePath());
+            pb.environment().put("TEMP", cacheDir.getAbsolutePath());
+            pb.environment().put("RUST_LOG", "info");
+
+            process = pb.start();
+            synchronized (stdinLock) {
+                stdinWriter = new java.io.BufferedWriter(
+                    new java.io.OutputStreamWriter(process.getOutputStream(), java.nio.charset.StandardCharsets.UTF_8)
+                );
+            }
+            running = true;
+            spircReady = false;
+            explicitlyPaused = false;
+            isTrackPlaying = false;
+            isTrackLoading = false;
+            lastStatus = "starting";
+
+            startAudioTrack();
+            startPcmPump(process.getInputStream());
+            startLogPump(process.getErrorStream());
+            Log.i(TAG, "librespot started (bitrate=" + activeBitrateKbps + "kbps, cachedCreds=" + hasCachedCredentials + ")");
+            emitStatus();
+        } catch (Exception e) {
+            lastStatus = "error: " + e.getMessage();
+            Log.e(TAG, "Failed to start librespot", e);
+            stopInternalLocked(true);
+        }
+    }
+
+    /**
+     * One-time native Spotify OAuth bootstrap using librespot's built-in PKCE flow.
+     * Opens the Spotify consent URL in the device browser; once approved, librespot
+     * persists reusable login5-compatible credentials in cacheDir/credentials.json
+     * and we immediately switch to normal PCM playback mode.
+     */
+    private void startOAuthBootstrapLocked(int bitrateKbps) {
+        if (oauthInProgress) return;
+        File bin = new File(appContext.getApplicationInfo().nativeLibraryDir, "liblibrespot.so");
+        if (!bin.exists()) return;
+
+        oauthInProgress = true;
+        activeBitrateKbps = normalizeBitrate(bitrateKbps);
+        lastStatus = "needs_auth";
+        emitStatus();
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(bin.getAbsolutePath());
+        cmd.add("--name");             cmd.add(DEVICE_NAME);
+        cmd.add("--device-type");      cmd.add("smartphone");
+        cmd.add("--backend");          cmd.add("pipe");
+        cmd.add("--bitrate");          cmd.add(String.valueOf(activeBitrateKbps));
+        cmd.add("--cache");            cmd.add(cacheDir.getAbsolutePath());
+        cmd.add("--enable-oauth");
+        cmd.add("--oauth-port");       cmd.add("8898");
+        cmd.add("--disable-discovery");
+
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(cacheDir);
+            pb.environment().put("HOME", appContext.getFilesDir().getAbsolutePath());
+            pb.environment().put("TMPDIR", cacheDir.getAbsolutePath());
+            pb.environment().put("RUST_LOG", "info");
+            Process authProc = pb.start();
+            process = authProc;
+            running = true;
+
+            // Read stdout for "Browse to: https://..." and open system browser
+            new Thread(() -> {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(authProc.getInputStream()))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        Log.i(TAG, "[OAuth stdout] " + line);
+                        int idx = line.indexOf("https://accounts.spotify.com/");
+                        if (idx >= 0) {
+                            String url = line.substring(idx).trim();
+                            openAuthUrlInBrowser(url);
+                            break;
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "OAuth stdout reader ended: " + e.getMessage());
+                }
+            }, "spotiecho-oauth-out").start();
+
+            // Monitor stderr until credentials.json is saved & authenticated, then restart in PCM mode
+            new Thread(() -> {
+                boolean authed = false;
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(authProc.getErrorStream()))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        Log.i(TAG, "[OAuth] " + line);
+                        if (line.contains("Authenticated as")) {
+                            authed = true;
+                            // Wait briefly for credentials.json flush to disk
+                            try { Thread.sleep(600); } catch (InterruptedException ignored) { }
+                            break;
+                        }
+                    }
+                } catch (Exception ignored) { }
+                synchronized (MobileLibrespotEngine.this) {
+                    oauthInProgress = false;
+                    stopInternalLocked(false);
+                    if (authed && desiredRunning) {
+                        Log.i(TAG, "OAuth bootstrap succeeded! Launching native PCM engine...");
+                        consecutiveRestarts = 0;
+                        launchProcessLocked(activeBitrateKbps);
+                        bringAppToForeground();
+                    }
+                }
+            }, "spotiecho-oauth-err").start();
+        } catch (Exception e) {
+            oauthInProgress = false;
+            lastStatus = "error: " + e.getMessage();
+            Log.e(TAG, "OAuth bootstrap failed", e);
+            emitStatus();
+        }
+    }
+
+    private void bringAppToForeground() {
+        mainHandler.post(() -> {
+            try {
+                android.content.Intent i = new android.content.Intent(appContext, MainActivity.class);
+                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP | android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                appContext.startActivity(i);
+            } catch (Exception ignored) { }
+        });
+    }
+
+    private void openAuthUrlInBrowser(String url) {
+        mainHandler.post(() -> {
+            try {
+                android.content.Intent intent = new android.content.Intent(
+                    android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse(url)
+                );
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                appContext.startActivity(intent);
+                Log.i(TAG, "Opened Spotify native engine OAuth URL in browser");
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to open OAuth URL in browser", e);
+            }
+        });
+    }
+
+    synchronized void handleInvalidCredentials() {
+        File credsFile = new File(cacheDir, "credentials.json");
+        if (credsFile.exists()) {
+            Log.w(TAG, "Removing invalid/incompatible credentials.json and switching to OAuth bootstrap");
+            //noinspection ResultOfMethodCallIgnored
+            credsFile.delete();
+        }
+        credentialsVerified = false;
+    }
+
+    private void startAudioTrack() {
+        int minBuf = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        );
+        audioTrackBufBytes = Math.max(minBuf * 2, 16384);
+        audioTrack = new AudioTrack.Builder()
+            .setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build())
+            .setAudioFormat(new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build())
+            .setBufferSizeInBytes(audioTrackBufBytes)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build();
+        audioTrack.setVolume(isDucked ? 0.22f : 1.0f);
+    }
+
+    private void applyAudioTrackGain(float gain) {
+        AudioTrack at = audioTrack;
+        if (at != null) {
+            try {
+                at.setVolume(gain);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private boolean requestAudioFocus() {
+        if (audioManager == null) return true;
+        if (hasAudioFocus) return true;
+        try {
+            int res;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(focusListener, mainHandler)
+                    .build();
+                res = audioManager.requestAudioFocus(audioFocusRequest);
+            } else {
+                //noinspection deprecation
+                res = audioManager.requestAudioFocus(
+                    focusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                );
+            }
+            hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+            return hasAudioFocus;
+        } catch (Exception e) {
+            Log.w(TAG, "requestAudioFocus failed: " + e.getMessage());
+            return true;
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null || !hasAudioFocus) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            } else {
+                //noinspection deprecation
+                audioManager.abandonAudioFocus(focusListener);
+            }
+        } catch (Exception ignored) { }
+        hasAudioFocus = false;
+        isDucked = false;
+    }
+
+    void pauseAndFlushAudio() {
+        AudioTrack at = audioTrack;
+        if (at != null) {
+            try {
+                if (at.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                    // Brief micro-mute ramp prevents audible click/pop on pause/skip
+                    at.setVolume(0.0f);
+                    try { Thread.sleep(16); } catch (InterruptedException ignored) { }
+                    at.pause();
+                }
+                at.flush();
+            } catch (Exception ignored) { }
+        }
+    }
+
+    void ensureAudioPlaying() {
+        requestAudioFocus();
+        AudioTrack at = audioTrack;
+        if (at != null) {
+            try {
+                if (at.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                    at.setVolume(isDucked ? 0.22f : 1.0f);
+                    at.play();
+                }
+            } catch (Exception ignored) { }
+        }
+    }
+
+    void applyPendingBitrateIfIdle() {
+        int next = pendingBitrateKbps;
+        if (next > 0 && next != activeBitrateKbps && !isTrackPlaying) {
+            mainHandler.post(() -> setBitrate(next, true));
+        }
+    }
+
+    void scheduleWatchdogRestartIfNeeded() {
+        if (!desiredRunning) return;
+        if (consecutiveRestarts >= 5) {
+            Log.w(TAG, "Max consecutive restarts reached; waiting for next token/network event");
+            return;
+        }
+        consecutiveRestarts++;
+        long delayMs = Math.min(15000L, 1500L * consecutiveRestarts);
+        Log.i(TAG, "Scheduling librespot watchdog restart #" + consecutiveRestarts + " in " + delayMs + "ms");
+        mainHandler.postDelayed(() -> {
+            synchronized (MobileLibrespotEngine.this) {
+                if (desiredRunning && !isRunning()) {
+                    int target = pendingBitrateKbps > 0 ? pendingBitrateKbps : activeBitrateKbps;
+                    pendingBitrateKbps = 0;
+                    launchProcessLocked(target);
+                }
+            }
+        }, delayMs);
+    }
+
+    private void startPcmPump(final InputStream pcm) {
+        pcmThread = new Thread(new PcmPump(this, pcm), "spotiecho-pcm");
+        pcmThread.setPriority(Thread.MAX_PRIORITY);
+        pcmThread.start();
+    }
+
+    private void startLogPump(final InputStream err) {
+        logThread = new Thread(new LogPump(this, err), "spotiecho-log");
+        logThread.setDaemon(true);
+        logThread.start();
+    }
+
+    private void emitStatus() {
+        EngineListener l = listener;
+        if (l != null) {
+            try {
+                l.onStatusChanged(getStatusJson());
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private static String jsonEscape(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c >= 0x20) sb.append(c);
+                    break;
+            }
+        }
+        return sb.toString();
+    }
+
+    void emitPlayerEvent(
+        String event,
+        String trackId,
+        long posMs,
+        long durMs,
+        String name,
+        String artist,
+        String album,
+        String cover,
+        String shuffle,
+        String repeat,
+        String repeatTrack
+    ) {
+        EngineListener l = listener;
+        if (l == null) return;
+        String json = "{\"event\":\"" + jsonEscape(event) + "\","
+            + "\"trackId\":\"" + jsonEscape(trackId) + "\","
+            + "\"positionMs\":" + Math.max(0L, posMs) + ","
+            + "\"durationMs\":" + Math.max(0L, durMs) + ","
+            + "\"name\":\"" + jsonEscape(name) + "\","
+            + "\"artist\":\"" + jsonEscape(artist) + "\","
+            + "\"album\":\"" + jsonEscape(album) + "\","
+            + "\"cover\":\"" + jsonEscape(cover) + "\","
+            + "\"shuffle\":\"" + jsonEscape(shuffle) + "\","
+            + "\"repeat\":\"" + jsonEscape(repeat) + "\","
+            + "\"repeatTrack\":\"" + jsonEscape(repeatTrack) + "\","
+            + "\"bitrate\":" + activeBitrateKbps + "}";
+        try {
+            l.onPlayerEvent(json);
+        } catch (Exception ignored) { }
+    }
+
+    void emitCanvasEvent(String trackId, String canvasUrl) {
+        EngineListener l = listener;
+        if (l == null) return;
+        String json = "{\"event\":\"canvas\","
+            + "\"trackId\":\"" + jsonEscape(trackId) + "\","
+            + "\"canvasUrl\":\"" + jsonEscape(canvasUrl) + "\"}";
+        try {
+            l.onPlayerEvent(json);
+        } catch (Exception ignored) { }
+    }
+
+    void syncNativeNotificationFromEngine(boolean playing, long posMs) {
+        if (currentTrackName == null || currentTrackName.isEmpty()) return;
+        try {
+            android.content.Intent intent = new android.content.Intent(appContext, PlaybackNotificationService.class);
+            intent.setAction(PlaybackNotificationService.ACTION_UPDATE);
+            intent.putExtra(PlaybackNotificationService.EXTRA_TITLE, currentTrackName);
+            intent.putExtra(PlaybackNotificationService.EXTRA_ARTIST, currentTrackArtist != null ? currentTrackArtist : "SpotiEcho");
+            intent.putExtra(PlaybackNotificationService.EXTRA_ALBUM, currentTrackAlbum != null ? currentTrackAlbum : "");
+            intent.putExtra(PlaybackNotificationService.EXTRA_COVER_URL, currentTrackCover != null ? currentTrackCover : "");
+            intent.putExtra(PlaybackNotificationService.EXTRA_IS_PLAYING, playing);
+            intent.putExtra(PlaybackNotificationService.EXTRA_DURATION_MS, currentDurationMs);
+            intent.putExtra(PlaybackNotificationService.EXTRA_POSITION_MS, Math.max(0L, posMs));
+            if (playing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                androidx.core.content.ContextCompat.startForegroundService(appContext, intent);
+            } else {
+                appContext.startService(intent);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    public long getAudioCacheSizeBytes() {
+        File filesDir = new File(cacheDir, "files");
+        return computeDirSize(filesDir);
+    }
+
+    public long clearAudioCache() {
+        File filesDir = new File(cacheDir, "files");
+        long before = computeDirSize(filesDir);
+        deleteChildren(filesDir);
+        emitStatus();
+        return before;
+    }
+
+    private static long computeDirSize(File dir) {
+        if (dir == null || !dir.exists()) return 0L;
+        if (dir.isFile()) return dir.length();
+        long sum = 0L;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File f : children) {
+                sum += computeDirSize(f);
+            }
+        }
+        return sum;
+    }
+
+    private static void deleteChildren(File dir) {
+        if (dir == null || !dir.exists() || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File f : children) {
+            if (f.isDirectory()) {
+                deleteChildren(f);
+            }
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
+    }
+
+    public String getPlaybackClockJson() {
+        long now = SystemClock.elapsedRealtime();
+        boolean pcmFlowing = isTrackPlaying && !isTrackLoading && pcmBytesSinceBase > 0L
+            && (now - lastPcmWriteRealtimeMs) < 450L;
+        long posMs;
+        if (pcmBytesSinceBase <= 0L) {
+            posMs = basePositionMs;
+        } else {
+            long sinceWrite = pcmFlowing ? Math.min(120L, Math.max(0L, now - lastPcmWriteRealtimeMs)) : 0L;
+            long writtenMs = (pcmBytesSinceBase * 1000L) / BYTES_PER_SEC + sinceWrite;
+            long pipelineLatencyMs = (audioTrackBufBytes * 1000L) / BYTES_PER_SEC + 30L;
+            posMs = basePositionMs + Math.max(0L, writtenMs - pipelineLatencyMs);
+        }
+        String safeTrack = currentTrackId == null ? "" : currentTrackId.replace("\"", "");
+        return "{\"trackId\":\"" + safeTrack + "\","
+            + "\"posMs\":" + posMs + ","
+            + "\"flowing\":" + pcmFlowing + ","
+            + "\"loading\":" + isTrackLoading + ","
+            + "\"playing\":" + isTrackPlaying + "}";
+    }
+
+    public String getStatusJson() {
+        String safeStatus = lastStatus == null ? "" : lastStatus.replace("\"", "'").replace("\n", " ");
+        return "{\"running\":" + isRunning() + ","
+            + "\"available\":" + isBinaryAvailable() + ","
+            + "\"status\":\"" + safeStatus + "\","
+            + "\"bitrate\":" + activeBitrateKbps + ","
+            + "\"pendingBitrate\":" + pendingBitrateKbps + ","
+            + "\"cacheBytes\":" + getAudioCacheSizeBytes() + ","
+            + "\"deviceName\":\"" + DEVICE_NAME + "\"}";
+    }
+
+    private static class PcmPump implements Runnable {
+        private final MobileLibrespotEngine engine;
+        private final InputStream in;
+
+        PcmPump(MobileLibrespotEngine engine, InputStream in) {
+            this.engine = engine;
+            this.in = in;
+        }
+
+        @Override
+        public void run() {
+            byte[] buf = new byte[8192];
+            int carry = 0;
+            try {
+                int n;
+                while (engine.running && (n = in.read(buf, carry, buf.length - carry)) > 0) {
+                    int total = carry + n;
+                    if (total < 1024) {
+                        carry = total;
+                        continue;
+                    }
+                    // Keep frames strictly aligned (4 bytes per stereo S16LE frame) EVEN when discarding!
+                    int aligned = total - (total % 4);
+                    int nextCarry = total - aligned;
+                    boolean skipOutput = engine.explicitlyPaused
+                        || (engine.seekMuteUntilRealtimeMs > 0L && SystemClock.elapsedRealtime() < engine.seekMuteUntilRealtimeMs);
+
+                    if (!skipOutput) {
+                        if (engine.seekMuteUntilRealtimeMs > 0L) {
+                            engine.seekMuteUntilRealtimeMs = 0L;
+                        }
+                        engine.ensureAudioPlaying();
+                        AudioTrack at = engine.audioTrack;
+                        if (at == null) break;
+
+                        int off = 0;
+                        while (off < aligned && engine.running && !engine.explicitlyPaused) {
+                            int w = at.write(buf, off, aligned - off);
+                            if (w <= 0) break;
+                            off += w;
+                            if (engine.explicitlyPaused) break;
+                            engine.pcmBytesSinceBase += w;
+                            engine.lastPcmWriteRealtimeMs = SystemClock.elapsedRealtime();
+                            engine.isTrackLoading = false;
+                            engine.isTrackPlaying = true;
+                        }
+                    }
+
+                    carry = nextCarry;
+                    if (carry > 0) {
+                        System.arraycopy(buf, aligned, buf, 0, carry);
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "PCM pump ended: " + e.getMessage());
+            }
+            Log.i(TAG, "librespot PCM stream closed");
+            boolean wasDesired = engine.desiredRunning;
+            engine.running = false;
+            engine.isTrackPlaying = false;
+            if (!engine.lastStatus.startsWith("error:")) {
+                engine.lastStatus = "stopped";
+            }
+            engine.emitStatus();
+            if (wasDesired) {
+                engine.scheduleWatchdogRestartIfNeeded();
+            }
+        }
+    }
+
+    private static class LogPump implements Runnable {
+        private final MobileLibrespotEngine engine;
+        private final InputStream in;
+
+        LogPump(MobileLibrespotEngine engine, InputStream in) {
+            this.engine = engine;
+            this.in = in;
+        }
+
+        private static long parseLongSafe(String s, long fallback) {
+            if (s == null || s.isEmpty()) return fallback;
+            try {
+                return Long.parseLong(s.trim());
+            } catch (Exception e) {
+                return fallback;
+            }
+        }
+
+        @Override
+        public void run() {
+            try {
+                BufferedReader r = new BufferedReader(new InputStreamReader(in));
+                String line;
+                while ((line = r.readLine()) != null) {
+                    Log.i(TAG, line);
+                    if (line.startsWith("__EVT__:")) {
+                        String[] parts = line.substring(8).split("\\|", -1);
+                        String evt = parts.length > 0 ? parts[0] : "";
+                        String trk = parts.length > 1 ? parts[1] : "";
+                        String posStr = parts.length > 2 ? parts[2] : "";
+                        String durStr = parts.length > 3 ? parts[3] : "";
+                        String name = parts.length > 4 ? parts[4].trim() : "";
+                        String artist = parts.length > 5 ? parts[5].trim() : "";
+                        String album = parts.length > 6 ? parts[6].trim() : "";
+                        String cover = parts.length > 7 ? parts[7].trim() : "";
+                        String shuffle = parts.length > 8 ? parts[8].trim() : "";
+                        String repeat = parts.length > 9 ? parts[9].trim() : "";
+                        String repeatTrack = parts.length > 10 ? parts[10].trim() : "";
+
+                        if ("preload_next".equals(evt) || "preloading".equals(evt)) {
+                            continue;
+                        } else if ("canvas".equals(evt)) {
+                            String canvasUrl = parts.length > 2 ? parts[2].trim() : "";
+                            engine.emitCanvasEvent(trk, canvasUrl);
+                        } else if ("loading".equals(evt)) {
+                            if (!engine.isTrackPlaying || (SystemClock.elapsedRealtime() - engine.lastPcmWriteRealtimeMs) > 1000L) {
+                                engine.notifyTrackLoading(trk);
+                            }
+                            engine.emitPlayerEvent(evt, trk, 0L, 0L, "", "", "", "", "", "", "");
+                        } else if ("track_changed".equals(evt)) {
+                            if (!trk.isEmpty()) engine.currentTrackId = trk;
+                            if (!name.isEmpty()) engine.currentTrackName = name;
+                            if (!artist.isEmpty()) engine.currentTrackArtist = artist;
+                            if (!album.isEmpty()) engine.currentTrackAlbum = album;
+                            if (!cover.isEmpty()) engine.currentTrackCover = cover;
+                            long dur = parseLongSafe(durStr, engine.currentDurationMs);
+                            if (dur > 0L) engine.currentDurationMs = dur;
+
+                            engine.explicitlyPaused = false;
+                            engine.ensureAudioPlaying();
+                            engine.basePositionMs = 0L;
+                            engine.pcmBytesSinceBase = 0L;
+                            engine.isTrackLoading = false;
+                            engine.isTrackPlaying = true;
+                            engine.syncNativeNotificationFromEngine(true, 0L);
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, engine.currentDurationMs,
+                                engine.currentTrackName, engine.currentTrackArtist, engine.currentTrackAlbum,
+                                engine.currentTrackCover, shuffle, repeat, repeatTrack);
+                        } else if ("playing".equals(evt)) {
+                            boolean trackChanged = false;
+                            if (!trk.isEmpty() && !trk.equals(engine.currentTrackId)) {
+                                engine.currentTrackId = trk;
+                                trackChanged = true;
+                            }
+                            engine.explicitlyPaused = false;
+                            engine.ensureAudioPlaying();
+                            long pos = parseLongSafe(posStr, 0L);
+                            long curComputed = engine.basePositionMs + (engine.pcmBytesSinceBase * 1000L) / BYTES_PER_SEC;
+                            if (trackChanged || Math.abs(pos - curComputed) > 350L) {
+                                engine.basePositionMs = pos;
+                                engine.pcmBytesSinceBase = 0L;
+                            }
+                            engine.isTrackLoading = false;
+                            engine.isTrackPlaying = true;
+                            engine.syncNativeNotificationFromEngine(true, pos);
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, pos, engine.currentDurationMs,
+                                engine.currentTrackName, engine.currentTrackArtist, engine.currentTrackAlbum,
+                                engine.currentTrackCover, shuffle, repeat, repeatTrack);
+                        } else if ("paused".equals(evt)) {
+                            long pos = parseLongSafe(posStr, engine.basePositionMs);
+                            engine.explicitlyPaused = true;
+                            engine.basePositionMs = pos;
+                            engine.pcmBytesSinceBase = 0L;
+                            engine.lastPcmWriteRealtimeMs = 0L;
+                            engine.isTrackPlaying = false;
+                            engine.isTrackLoading = false;
+                            engine.pauseAndFlushAudio();
+                            engine.syncNativeNotificationFromEngine(false, pos);
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, pos, engine.currentDurationMs,
+                                engine.currentTrackName, engine.currentTrackArtist, engine.currentTrackAlbum,
+                                engine.currentTrackCover, shuffle, repeat, repeatTrack);
+                            engine.applyPendingBitrateIfIdle();
+                        } else if ("seeked".equals(evt) || "position_correction".equals(evt)) {
+                            if (!trk.isEmpty()) engine.currentTrackId = trk;
+                            long pos = parseLongSafe(posStr, 0L);
+                            engine.onEngineSeekConfirmed(pos);
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, pos, engine.currentDurationMs,
+                                "", "", "", "", "", "", "");
+                        } else if ("stopped".equals(evt) || "end_of_track".equals(evt)) {
+                            engine.explicitlyPaused = true;
+                            engine.isTrackPlaying = false;
+                            engine.isTrackLoading = false;
+                            engine.pcmBytesSinceBase = 0L;
+                            engine.lastPcmWriteRealtimeMs = 0L;
+                            engine.pauseAndFlushAudio();
+                            engine.syncNativeNotificationFromEngine(false, 0L);
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, engine.currentDurationMs,
+                                "", "", "", "", "", "", "");
+                            engine.applyPendingBitrateIfIdle();
+                        } else if ("session_disconnected".equals(evt)) {
+                            engine.spircReady = false;
+                            if (!engine.lastLoadCmd.isEmpty() && (SystemClock.elapsedRealtime() - engine.lastLoadCmdAtMs) < 10_000L) {
+                                engine.pendingReplayCmd = engine.lastLoadCmd;
+                                Log.w(TAG, "Saved pending LOAD command to replay after reconnect");
+                            }
+                        } else if ("shuffle_changed".equals(evt) || "repeat_changed".equals(evt)) {
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, 0L,
+                                "", "", "", "", shuffle, repeat, repeatTrack);
+                        }
+                        continue;
+                    }
+
+                    if (line.contains("INVALID_CREDENTIALS")) {
+                        engine.lastStatus = "needs_auth";
+                        engine.handleInvalidCredentials();
+                        engine.emitStatus();
+                    } else if (line.contains("Authenticated as")) {
+                        engine.lastStatus = "ready";
+                        engine.emitStatus();
+                    } else if (line.contains("Connection to server closed")
+                            || line.contains("Spirc shut down unexpectedly")
+                            || line.contains("No address associated with hostname")) {
+                        engine.spircReady = false;
+                        if (!engine.lastLoadCmd.isEmpty() && (SystemClock.elapsedRealtime() - engine.lastLoadCmdAtMs) < 10_000L) {
+                            engine.pendingReplayCmd = engine.lastLoadCmd;
+                        }
+                    } else if (line.contains("active device is <>") || (line.contains("spirc") && line.contains("active device is") && !line.contains("unexpected"))) {
+                        engine.consecutiveRestarts = 0;
+                        engine.credentialsVerified = true;
+                        engine.spircReady = true;
+                        final String toReplay = engine.pendingReplayCmd;
+                        if (toReplay != null && !toReplay.isEmpty()) {
+                            engine.pendingReplayCmd = "";
+                            Log.i(TAG, "Spirc reconnected -> replaying dropped LOAD command!");
+                            engine.mainHandler.postDelayed(() -> engine.sendCommand(toReplay), 250L);
+                        }
+                    } else if (line.contains("Spirc") || (line.contains("spirc") && !line.contains("ERROR") && !line.contains("error") && !line.contains("unexpected"))) {
+                        engine.consecutiveRestarts = 0;
+                        engine.credentialsVerified = true;
+                        engine.spircReady = true;
+                    } else if (line.contains("Loading <")) {
+                        engine.consecutiveRestarts = 0;
+                        engine.credentialsVerified = true;
+                        engine.spircReady = true;
+                        engine.lastStatus = "playing";
+                    } else if (line.contains("ERROR") || line.contains("error")) {
+                        engine.lastStatus = "error: " + line;
+                        engine.emitStatus();
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+    }
+}

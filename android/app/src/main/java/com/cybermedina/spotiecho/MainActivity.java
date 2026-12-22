@@ -1,0 +1,999 @@
+package com.cybermedina.spotiecho;
+
+import android.Manifest;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.splashscreen.SplashScreen;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
+import com.getcapacitor.BridgeWebViewClient;
+import java.lang.ref.WeakReference;
+import java.util.Locale;
+
+public class MainActivity extends BridgeActivity {
+
+    private static WeakReference<MainActivity> activeInstance = new WeakReference<>(null);
+
+    private volatile boolean webContentReady = false;
+    private volatile boolean currentLightIcons = false;
+    private volatile boolean isNetworkOffline = false;
+    private volatile boolean isNetworkMetered = false;
+    private volatile boolean isNetworkSaveData = false;
+    private volatile String currentNetworkJson = "{\"type\":\"unknown\",\"isMetered\":false,\"online\":true,\"saveData\":false,\"downstreamKbps\":0}";
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private OtaBundleManager otaManager;
+    private NativeMediaDiskCache mediaCache;
+    private MobileLibrespotEngine audioEngine;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private Vibrator vibrator;
+    private boolean hapticHasLowTick = false;
+    private boolean hapticHasTick = false;
+    private boolean hapticHasClick = false;
+    private boolean hapticHasThud = false;
+    private boolean hapticHasQuickRise = false;
+    private AudioManager audioManager;
+    private BroadcastReceiver volumeChangeReceiver;
+    private boolean volumeReceiverRegistered = false;
+    private volatile int lastPushedVolumePct = -1;
+    private volatile long lastAppVolumeSetMs = 0L;
+
+    public static void dispatchNativeMediaAction(String action, double seekSec) {
+        MainActivity act = activeInstance.get();
+        if (act == null || act.isFinishing()) return;
+        act.runOnUiThread(() -> {
+            WebView wv = (act.bridge != null) ? act.bridge.getWebView() : null;
+            if (wv == null) return;
+            String js = String.format(
+                Locale.US,
+                "(function(){ if(typeof window.handleNativeMediaAction==='function'){ window.handleNativeMediaAction('%s', %.3f); } })()",
+                action, seekSec
+            );
+            wv.evaluateJavascript(js, null);
+        });
+    }
+
+    private void evalJsOnUi(final String js) {
+        runOnUiThread(() -> {
+            WebView wv = (bridge != null) ? bridge.getWebView() : null;
+            if (wv != null && !isFinishing() && !isDestroyed()) {
+                wv.evaluateJavascript(js, null);
+            }
+        });
+    }
+
+    private final OtaBundleManager.OtaListener otaListener = new OtaBundleManager.OtaListener() {
+        @Override
+        public void onOtaReady(String remoteBuild) {
+            String safe = remoteBuild.replace("'", "");
+            evalJsOnUi("(function(){ if(typeof window.onNativeOtaReady==='function'){ window.onNativeOtaReady('" + safe + "'); } })()");
+        }
+
+        @Override
+        public void onOtaStatus(String status) {
+            String safe = status.replace("'", "");
+            evalJsOnUi("(function(){ if(typeof window.onNativeOtaStatus==='function'){ window.onNativeOtaStatus('" + safe + "'); } })()");
+        }
+    };
+
+    private class NativeSystemBarsBridge {
+        @JavascriptInterface
+        public void setImmersive(boolean immersive, boolean lightStatusBarIcons) {
+            currentLightIcons = lightStatusBarIcons;
+            runOnUiThread(MainActivity.this::applySystemBarsState);
+        }
+
+        @JavascriptInterface
+        public void onAppReady() {
+            webContentReady = true;
+        }
+
+        @JavascriptInterface
+        public String getNetworkState() {
+            return currentNetworkJson;
+        }
+
+        @JavascriptInterface
+        public void haptic(String kind) {
+            performNativeHaptic(kind != null ? kind : "tick");
+        }
+
+        @JavascriptInterface
+        public int getSystemVolume() {
+            return getSystemMusicVolumePercent();
+        }
+
+        @JavascriptInterface
+        public void setSystemVolume(int percent) {
+            setSystemMusicVolumePercent(percent);
+        }
+
+        @JavascriptInterface
+        public void setKeepScreenOn(boolean enabled) {
+            runOnUiThread(() -> {
+                Window w = getWindow();
+                if (w == null) return;
+                if (enabled) {
+                    w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void checkOtaUpdate(boolean force) {
+            if (otaManager != null && !isNetworkOffline) {
+                otaManager.checkForUpdateAsync(force, isNetworkMetered, otaListener);
+            }
+        }
+
+        @JavascriptInterface
+        public void applyOtaUpdate() {
+            if (otaManager != null) {
+                otaManager.activatePendingBuildNow();
+            }
+            runOnUiThread(() -> {
+                WebView wv = (bridge != null) ? bridge.getWebView() : null;
+                if (wv != null) {
+                    wv.loadUrl(OtaBundleManager.REMOTE_BASE_URL);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void updateMediaNotification(
+            String title,
+            String artist,
+            String album,
+            String coverUrl,
+            boolean isPlaying,
+            long durationMs,
+            long positionMs
+        ) {
+            startMediaNotificationService(title, artist, album, coverUrl, isPlaying, durationMs, positionMs, false, false);
+        }
+
+        @JavascriptInterface
+        public void updateMediaNotificationV2(
+            String title,
+            String artist,
+            String album,
+            String coverUrl,
+            boolean isPlaying,
+            long durationMs,
+            long positionMs,
+            boolean isLiked
+        ) {
+            startMediaNotificationService(title, artist, album, coverUrl, isPlaying, durationMs, positionMs, isLiked, true);
+        }
+
+        @JavascriptInterface
+        public String getAudioEngineDeviceName() {
+            if (audioEngine != null && audioEngine.isBinaryAvailable()) {
+                return MobileLibrespotEngine.DEVICE_NAME;
+            }
+            return "";
+        }
+
+        @JavascriptInterface
+        public void startAudioEngine(String accessToken, int bitrateKbps) {
+            if (audioEngine != null && audioEngine.isBinaryAvailable()) {
+                audioEngine.start(accessToken, bitrateKbps);
+            }
+        }
+
+        @JavascriptInterface
+        public void stopAudioEngine() {
+            if (audioEngine != null) {
+                audioEngine.stop();
+            }
+        }
+
+        @JavascriptInterface
+        public void setAudioEngineBitrate(int bitrateKbps, boolean immediate) {
+            if (audioEngine != null) {
+                audioEngine.setBitrate(bitrateKbps, immediate);
+            }
+        }
+
+        @JavascriptInterface
+        public String getAudioEngineStatus() {
+            if (audioEngine == null) return "{\"running\":false,\"available\":false}";
+            return audioEngine.getStatusJson();
+        }
+
+        @JavascriptInterface
+        public String getPlaybackClockJson() {
+            if (audioEngine == null) return "{\"trackId\":\"\",\"posMs\":0,\"flowing\":false,\"loading\":false,\"playing\":false}";
+            return audioEngine.getPlaybackClockJson();
+        }
+
+        @JavascriptInterface
+        public void notifyTrackLoading(String trackId) {
+            if (audioEngine != null) {
+                audioEngine.notifyTrackLoading(trackId);
+            }
+        }
+
+        @JavascriptInterface
+        public void notifyTrackSeeked(long posMs) {
+            if (audioEngine != null) {
+                audioEngine.notifyTrackSeeked(posMs);
+            }
+        }
+
+        @JavascriptInterface
+        public long clearAudioEngineCache() {
+            if (audioEngine == null) return 0L;
+            return audioEngine.clearAudioCache();
+        }
+
+        @JavascriptInterface
+        public boolean isAudioEngineReady() {
+            return audioEngine != null && audioEngine.isSpircReady();
+        }
+
+        @JavascriptInterface
+        public boolean sendAudioEngineCommand(String cmdLine) {
+            return audioEngine != null && audioEngine.sendCommand(cmdLine);
+        }
+    }
+
+    private void startMediaNotificationService(
+        String title,
+        String artist,
+        String album,
+        String coverUrl,
+        boolean isPlaying,
+        long durationMs,
+        long positionMs,
+        boolean isLiked,
+        boolean hasLikedFlag
+    ) {
+        Intent intent = new Intent(MainActivity.this, PlaybackNotificationService.class);
+        intent.setAction(PlaybackNotificationService.ACTION_UPDATE);
+        intent.putExtra(PlaybackNotificationService.EXTRA_TITLE, title != null ? title : "");
+        intent.putExtra(PlaybackNotificationService.EXTRA_ARTIST, artist != null ? artist : "");
+        intent.putExtra(PlaybackNotificationService.EXTRA_ALBUM, album != null ? album : "");
+        intent.putExtra(PlaybackNotificationService.EXTRA_COVER_URL, coverUrl != null ? coverUrl : "");
+        intent.putExtra(PlaybackNotificationService.EXTRA_IS_PLAYING, isPlaying);
+        intent.putExtra(PlaybackNotificationService.EXTRA_DURATION_MS, durationMs);
+        intent.putExtra(PlaybackNotificationService.EXTRA_POSITION_MS, positionMs);
+        if (hasLikedFlag) {
+            intent.putExtra(PlaybackNotificationService.EXTRA_IS_LIKED, isLiked);
+        }
+        try {
+            if (isPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(MainActivity.this, intent);
+            } else {
+                startService(intent);
+            }
+        } catch (Exception e) {
+            android.util.Log.e("SpotiEchoMedia", "Failed to start PlaybackNotificationService", e);
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        SplashScreen splashScreen = SplashScreen.installSplashScreen(this);
+        // Keep native splash until local bundle paints Home (tight failsafe since boot is now <250ms local!)
+        splashScreen.setKeepOnScreenCondition(() -> !webContentReady);
+        mainHandler.postDelayed(() -> webContentReady = true, 1400);
+
+        otaManager = new OtaBundleManager(this);
+        mediaCache = NativeMediaDiskCache.getInstance(this);
+        audioEngine = MobileLibrespotEngine.getInstance(this);
+        audioEngine.setListener(new MobileLibrespotEngine.EngineListener() {
+            @Override
+            public void onStatusChanged(String statusJson) {
+                evalJsOnUi("(function(){ if(typeof window.onNativeAudioEngineStatus==='function'){ window.onNativeAudioEngineStatus(" + statusJson + "); } })()");
+            }
+
+            @Override
+            public void onPlayerEvent(String eventJson) {
+                evalJsOnUi("(function(){ if(typeof window.onNativeLibrespotEvent==='function'){ window.onNativeLibrespotEvent(" + eventJson + "); } })()");
+            }
+        });
+        initVibrator();
+        initAudioManager();
+        initNetworkMonitor();
+
+        super.onCreate(savedInstanceState);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        activeInstance = new WeakReference<>(this);
+        configureWindow();
+        configureWebViewForSpotify();
+        configureNativeBackHandler();
+        requestNotificationPermissionIfNeeded();
+
+        // Silent background OTA check 3.5s after launch (never blocks startup!)
+        mainHandler.postDelayed(() -> {
+            if (otaManager != null && !isNetworkOffline) {
+                otaManager.checkForUpdateAsync(false, isNetworkMetered, otaListener);
+            }
+        }, 3500);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        activeInstance = new WeakReference<>(this);
+        applySystemBarsState();
+        refreshNetworkState(true);
+        registerVolumeReceiver();
+        pushSystemVolumeToJs(true);
+    }
+
+    @Override
+    public void onPause() {
+        unregisterVolumeReceiver();
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applySystemBarsState();
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        unregisterVolumeReceiver();
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) { }
+        }
+        if (otaManager != null) {
+            otaManager.shutdown();
+        }
+        super.onDestroy();
+    }
+
+    private void initVibrator() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibratorManager vm = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) vibrator = vm.getDefaultVibrator();
+            } else {
+                //noinspection deprecation
+                vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (vibrator != null && vibrator.hasVibrator() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                hapticHasTick = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK);
+                hapticHasClick = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK);
+                hapticHasQuickRise = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    hapticHasLowTick = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK);
+                    hapticHasThud = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD);
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void initAudioManager() {
+        try {
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        } catch (Exception ignored) { }
+    }
+
+    private int getSystemMusicVolumePercent() {
+        try {
+            if (audioManager == null) return 100;
+            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) return 100;
+            int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int pct = Math.round((cur * 100f) / max);
+            return Math.max(0, Math.min(100, pct));
+        } catch (Exception ignored) {
+            return 100;
+        }
+    }
+
+    private void setSystemMusicVolumePercent(int percent) {
+        try {
+            if (audioManager == null) return;
+            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) return;
+            int clamped = Math.max(0, Math.min(100, percent));
+            int targetIndex = Math.round((clamped / 100f) * max);
+            int currentIndex = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            lastAppVolumeSetMs = System.currentTimeMillis();
+            lastPushedVolumePct = clamped;
+            if (targetIndex != currentIndex) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void pushSystemVolumeToJs(boolean force) {
+        int pct = getSystemMusicVolumePercent();
+        if (!force && pct == lastPushedVolumePct) return;
+        lastPushedVolumePct = pct;
+        evalJsOnUi("(function(){ if(typeof window.onNativeVolumeChanged==='function'){ window.onNativeVolumeChanged(" + pct + "); } })()");
+    }
+
+    private void registerVolumeReceiver() {
+        if (volumeReceiverRegistered) return;
+        try {
+            if (volumeChangeReceiver == null) {
+                volumeChangeReceiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        if (intent == null) return;
+                        int streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1);
+                        if (streamType != -1 && streamType != AudioManager.STREAM_MUSIC) return;
+                        // Ignore echo from our own setSystemVolume() call to keep slider drag smooth
+                        if (System.currentTimeMillis() - lastAppVolumeSetMs < 180L) return;
+                        pushSystemVolumeToJs(false);
+                    }
+                };
+            }
+            IntentFilter filter = new IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(volumeChangeReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(volumeChangeReceiver, filter);
+            }
+            volumeReceiverRegistered = true;
+        } catch (Exception ignored) { }
+    }
+
+    private void unregisterVolumeReceiver() {
+        if (!volumeReceiverRegistered || volumeChangeReceiver == null) return;
+        try {
+            unregisterReceiver(volumeChangeReceiver);
+        } catch (Exception ignored) { }
+        volumeReceiverRegistered = false;
+    }
+
+    private void vibrateTouchEffect(VibrationEffect effect) {
+        if (vibrator == null || effect == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            VibrationAttributes attrs = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH);
+            vibrator.vibrate(effect, attrs);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator.vibrate(effect);
+        }
+    }
+
+    private void performNativeHaptic(String kind) {
+        try {
+            if (vibrator != null && vibrator.hasVibrator()) {
+                // 1. Samsung / Android 11+ Linear Resonant Actuator (LRA) HD Primitives
+                //    Routed via VibrationAttributes.USAGE_TOUCH on Android 13+ for crisp One UI HD haptics.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    VibrationEffect hd = null;
+                    switch (kind) {
+                        case "slider_tick":
+                        case "tick":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.38f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.28f)
+                                    .compose();
+                            }
+                            break;
+                        case "slider_mid":
+                            if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.46f)
+                                    .compose();
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.52f)
+                                    .compose();
+                            }
+                            break;
+                        case "slider_bound":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasThud) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.62f)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.52f)
+                                    .compose();
+                            }
+                            break;
+                        case "popover_open":
+                            if (hapticHasQuickRise) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, 0.32f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.34f)
+                                    .compose();
+                            }
+                            break;
+                        case "menu_select":
+                            if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.42f)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.42f)
+                                    .compose();
+                            }
+                            break;
+                        case "popover_close":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.22f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.20f)
+                                    .compose();
+                            }
+                            break;
+                        case "sheet_open":
+                            if (hapticHasQuickRise) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, 0.38f)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.40f)
+                                    .compose();
+                            }
+                            break;
+                        case "sheet_dismiss":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasThud) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.45f)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.44f)
+                                    .compose();
+                            }
+                            break;
+                        case "device_switch":
+                            if (hapticHasTick && hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.40f)
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.72f, 28)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.65f)
+                                    .compose();
+                            }
+                            break;
+                        case "dock_lift":
+                            if (hapticHasQuickRise) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, 0.36f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.38f)
+                                    .compose();
+                            }
+                            break;
+                        case "dock_edge":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasThud) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.46f)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.42f)
+                                    .compose();
+                            }
+                            break;
+                        case "play":
+                            if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.48f)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.45f)
+                                    .compose();
+                            }
+                            break;
+                        case "pause":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.38f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.32f)
+                                    .compose();
+                            }
+                            break;
+                        case "lyric_jump":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.30f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.24f)
+                                    .compose();
+                            }
+                            break;
+                        case "np_panel":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.35f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.30f)
+                                    .compose();
+                            }
+                            break;
+                        case "toggle_on":
+                            if (hapticHasTick && hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.42f)
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.68f, 16)
+                                    .compose();
+                            } else if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.58f)
+                                    .compose();
+                            }
+                            break;
+                        case "toggle_off":
+                        case "unlike":
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hapticHasLowTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.50f)
+                                    .compose();
+                            } else if (hapticHasTick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.36f)
+                                    .compose();
+                            }
+                            break;
+                        case "like":
+                            if (hapticHasQuickRise && hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, 0.55f)
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.85f, 36)
+                                    .compose();
+                            }
+                            break;
+                        case "snap":
+                        case "heavy":
+                        case "tap":
+                        default:
+                            if (hapticHasClick) {
+                                hd = VibrationEffect.startComposition()
+                                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.62f)
+                                    .compose();
+                            }
+                            break;
+                    }
+                    if (hd != null) {
+                        vibrateTouchEffect(hd);
+                        return;
+                    }
+                }
+
+                // 2. Android 10+ predefined effects fallback (also routed through USAGE_TOUCH on API 33+)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    int effectId;
+                    switch (kind) {
+                        case "slider_bound":
+                        case "snap":
+                        case "tap":
+                        case "toggle_on":
+                            effectId = VibrationEffect.EFFECT_CLICK;
+                            break;
+                        case "heavy":
+                            effectId = VibrationEffect.EFFECT_HEAVY_CLICK;
+                            break;
+                        case "like":
+                            effectId = VibrationEffect.EFFECT_DOUBLE_CLICK;
+                            break;
+                        case "slider_tick":
+                        case "toggle_off":
+                        case "unlike":
+                        case "tick":
+                        default:
+                            effectId = VibrationEffect.EFFECT_TICK;
+                            break;
+                    }
+                    vibrateTouchEffect(VibrationEffect.createPredefined(effectId));
+                    return;
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    long ms = "heavy".equals(kind) ? 12 : ("snap".equals(kind) ? 8 : 5);
+                    vibrateTouchEffect(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+                    return;
+                }
+            }
+
+            // 3. View HapticFeedbackConstants fallback (uses Samsung One UI native constants on API 34+)
+            runOnUiThread(() -> {
+                try {
+                    WebView wv = (bridge != null) ? bridge.getWebView() : null;
+                    if (wv == null) return;
+                    int flag = HapticFeedbackConstants.CLOCK_TICK;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        if ("slider_tick".equals(kind) || "tick".equals(kind)) {
+                            flag = HapticFeedbackConstants.SEGMENT_FREQUENT_TICK;
+                        } else if ("toggle_on".equals(kind)) {
+                            flag = HapticFeedbackConstants.TOGGLE_ON;
+                        } else if ("toggle_off".equals(kind)) {
+                            flag = HapticFeedbackConstants.TOGGLE_OFF;
+                        } else if ("slider_bound".equals(kind) || "snap".equals(kind)) {
+                            flag = HapticFeedbackConstants.CONFIRM;
+                        }
+                    } else if ("heavy".equals(kind)) {
+                        flag = HapticFeedbackConstants.LONG_PRESS;
+                    }
+                    wv.performHapticFeedback(flag);
+                } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
+    }
+
+    private void initNetworkMonitor() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            refreshNetworkState(false);
+            if (connectivityManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(@NonNull Network network) {
+                        refreshNetworkState(true);
+                    }
+
+                    @Override
+                    public void onLost(@NonNull Network network) {
+                        refreshNetworkState(true);
+                    }
+
+                    @Override
+                    public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities caps) {
+                        refreshNetworkState(true);
+                    }
+                };
+                connectivityManager.registerDefaultNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void refreshNetworkState(boolean notifyJs) {
+        String type = "none";
+        boolean online = false;
+        boolean metered = false;
+        boolean saveData = false;
+        int downstreamKbps = 0;
+
+        try {
+            if (connectivityManager != null) {
+                Network active = connectivityManager.getActiveNetwork();
+                NetworkCapabilities caps = active != null ? connectivityManager.getNetworkCapabilities(active) : null;
+                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    online = true;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        type = "wifi";
+                    } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                        type = "ethernet";
+                    } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        type = "cellular";
+                    } else {
+                        type = "unknown";
+                    }
+                    metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                        || "cellular".equals(type);
+                    downstreamKbps = Math.max(0, caps.getLinkDownstreamBandwidthKbps());
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    saveData = connectivityManager.getRestrictBackgroundStatus()
+                        == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
+                }
+            }
+        } catch (Exception ignored) { }
+
+        String nextJson = String.format(
+            Locale.US,
+            "{\"type\":\"%s\",\"isMetered\":%b,\"online\":%b,\"saveData\":%b,\"downstreamKbps\":%d}",
+            type, metered, online, saveData, downstreamKbps
+        );
+
+        boolean changed = !nextJson.equals(currentNetworkJson);
+        boolean wasOffline = isNetworkOffline;
+        isNetworkOffline = !online;
+        isNetworkMetered = metered;
+        isNetworkSaveData = saveData;
+        currentNetworkJson = nextJson;
+
+        if (wasOffline && online && audioEngine != null) {
+            audioEngine.onNetworkRestored();
+        }
+
+        if (notifyJs && changed) {
+            evalJsOnUi("(function(){ if(typeof window.onNativeNetworkChange==='function'){ window.onNativeNetworkChange(" + nextJson + "); } })()");
+        }
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    new String[]{ Manifest.permission.POST_NOTIFICATIONS },
+                    2001
+                );
+            }
+        }
+    }
+
+    private void configureNativeBackHandler() {
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                WebView webView = (bridge != null) ? bridge.getWebView() : null;
+                if (webView == null) {
+                    moveTaskToBack(true);
+                    return;
+                }
+                webView.evaluateJavascript(
+                    "(function(){ return (typeof window.handleNativeBackPress === 'function') ? Boolean(window.handleNativeBackPress()) : false; })()",
+                    result -> {
+                        if (!"true".equals(result)) {
+                            moveTaskToBack(true);
+                        }
+                    }
+                );
+            }
+        });
+    }
+
+    private void configureWindow() {
+        Window window = getWindow();
+        if (window == null) return;
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+        applySystemBarsState();
+    }
+
+    private void applySystemBarsState() {
+        Window window = getWindow();
+        if (window == null) return;
+        View decorView = window.getDecorView();
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
+        if (controller == null) return;
+
+        controller.show(WindowInsetsCompat.Type.systemBars());
+        controller.setAppearanceLightStatusBars(currentLightIcons);
+        controller.setAppearanceLightNavigationBars(currentLightIcons);
+    }
+
+    private void configureWebViewForSpotify() {
+        if (this.bridge == null) return;
+        WebView webView = this.bridge.getWebView();
+        if (webView == null) return;
+
+        webView.setBackgroundColor(Color.parseColor("#0c0f14"));
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.addJavascriptInterface(new NativeSystemBarsBridge(), "SpotiEchoNative");
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+
+        String ua = settings.getUserAgentString();
+        if (ua != null && ua.contains("; wv")) {
+            settings.setUserAgentString(ua.replace("; wv", ""));
+        }
+
+        webView.setWebViewClient(new BridgeWebViewClient(this.bridge) {
+            @Nullable
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                // 1. Instant local App Shell (APK bundled assets + incremental OTA -> <10ms, works offline!)
+                if (otaManager != null) {
+                    WebResourceResponse shellResp = otaManager.interceptAppShell(request);
+                    if (shellResp != null) return shellResp;
+                }
+                // 2. 200 MB persistent Disk LRU Cache for Spotify covers, logos & Motion Artwork MP4s (with Range 206)
+                if (mediaCache != null) {
+                    WebResourceResponse mediaResp = mediaCache.interceptMedia(request, isNetworkOffline, isNetworkSaveData);
+                    if (mediaResp != null) return mediaResp;
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                super.onPageCommitVisible(view, url);
+                mainHandler.postDelayed(() -> webContentReady = true, 220);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                mainHandler.postDelayed(() -> webContentReady = true, 80);
+            }
+        });
+
+        webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+            @Override
+            public Bitmap getDefaultVideoPoster() {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+            }
+
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                if (request == null) return;
+                String[] resources = request.getResources();
+                for (String resource : resources) {
+                    if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(resource)) {
+                        runOnUiThread(() ->
+                            request.grant(new String[]{ PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID })
+                        );
+                        return;
+                    }
+                }
+                super.onPermissionRequest(request);
+            }
+        });
+    }
+}

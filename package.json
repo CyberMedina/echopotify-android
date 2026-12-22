@@ -1,0 +1,16 @@
+{
+  "name": "spotiecho-capacitor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SpotiEcho Android Capacitor Wrapper (live server.url)",
+  "scripts": {
+    "sync": "cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/android": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}
