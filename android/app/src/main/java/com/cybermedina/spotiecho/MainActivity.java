@@ -1163,9 +1163,11 @@ public class MainActivity extends BridgeActivity {
         controller.setSystemBarsBehavior(
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         );
-        if (currentImmersive) {
+        boolean isPortraitPhone = getResources().getConfiguration().orientation
+            == android.content.res.Configuration.ORIENTATION_PORTRAIT;
+        if (currentImmersive && !isPortraitPhone) {
             controller.hide(WindowInsetsCompat.Type.systemBars());
-        } else if (currentHideStatusBarOnly) {
+        } else if (currentImmersive || currentHideStatusBarOnly) {
             controller.hide(WindowInsetsCompat.Type.statusBars());
             controller.show(WindowInsetsCompat.Type.navigationBars());
         } else {

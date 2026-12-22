@@ -460,11 +460,15 @@ public class MobileLibrespotEngine {
             return false;
         }
         String clean = cmdLine.replace("\r", "").replace("\n", "").trim();
-        if (clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|")) {
+        if (clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|") || clean.startsWith("LOAD_RADIO|")) {
+            explicitlyPaused = false;
             lastLoadCmd = clean;
             lastLoadCmdAtMs = SystemClock.elapsedRealtime();
             pendingReplayCmd = "";
+        } else if ("PLAY".equals(clean)) {
+            explicitlyPaused = false;
         } else if ("PAUSE".equals(clean)) {
+            explicitlyPaused = true;
             pendingReplayCmd = "";
         }
         synchronized (stdinLock) {
