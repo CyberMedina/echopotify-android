@@ -229,6 +229,7 @@ public class MobileLibrespotEngine {
           .append(" (Android ").append(Build.VERSION.RELEASE).append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("State: running=").append(running)
           .append(" spircReady=").append(spircReady)
+          .append(" oauth=").append(oauthInProgress)
           .append(" status=").append(lastStatus)
           .append(" bitrate=").append(activeBitrateKbps).append("k")
           .append(" focus=").append(hasAudioFocus)
@@ -549,14 +550,30 @@ public class MobileLibrespotEngine {
      * and we immediately switch to normal PCM playback mode.
      */
     private void startOAuthBootstrapLocked(int bitrateKbps) {
-        if (oauthInProgress) return;
+        if (oauthInProgress) {
+            if (process != null && process.isAlive()) {
+                recordDiag("INFO", "OAuth bootstrap already running; ignoring duplicate request");
+                return;
+            }
+            recordDiag("WARN", "OAuth flag was stuck with dead process; resetting");
+            oauthInProgress = false;
+        }
         File bin = new File(appContext.getApplicationInfo().nativeLibraryDir, "liblibrespot.so");
-        if (!bin.exists()) return;
+        if (!bin.exists()) {
+            recordDiag("ERR", "OAuth aborted: liblibrespot.so missing at " + bin.getAbsolutePath());
+            return;
+        }
+
+        if (process != null && process.isAlive()) {
+            recordDiag("WARN", "Destroying previous librespot process before OAuth bootstrap");
+            try { process.destroy(); } catch (Exception ignored) { }
+        }
 
         oauthInProgress = true;
         activeBitrateKbps = normalizeBitrate(bitrateKbps);
         lastStatus = "needs_auth";
         emitStatus();
+        recordDiag("INFO", "OAuth bootstrap starting (port=8898, bitrate=" + activeBitrateKbps + "k)");
 
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
@@ -579,7 +596,7 @@ public class MobileLibrespotEngine {
             process = authProc;
             running = true;
 
-            // Read stdout for "Browse to: https://..." and open system browser
+            // Read stdout for "Browse to: https://..." and open browser
             new Thread(() -> {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(authProc.getInputStream()))) {
                     String line;
@@ -588,12 +605,16 @@ public class MobileLibrespotEngine {
                         int idx = line.indexOf("https://accounts.spotify.com/");
                         if (idx >= 0) {
                             String url = line.substring(idx).trim();
+                            recordDiag("INFO", "[OAuth stdout] Received Spotify authorize URL (len=" + url.length() + ")");
                             openAuthUrlInBrowser(url);
                             break;
+                        } else {
+                            recordDiag("INFO", "[OAuth stdout] " + line);
                         }
                     }
                 } catch (Exception e) {
                     Log.w(TAG, "OAuth stdout reader ended: " + e.getMessage());
+                    recordDiag("WARN", "OAuth stdout reader ended: " + e.getMessage());
                 }
             }, "spotiecho-oauth-out").start();
 
@@ -604,6 +625,11 @@ public class MobileLibrespotEngine {
                     String line;
                     while ((line = br.readLine()) != null) {
                         Log.i(TAG, "[OAuth] " + line);
+                        String low = line.toLowerCase(java.util.Locale.US);
+                        String lvl = (low.contains("error") || low.contains("failed") || low.contains("panicked"))
+                            ? "ERR"
+                            : (low.contains("warn") ? "WARN" : "INFO");
+                        recordDiag(lvl, "[OAuth] " + line);
                         if (line.contains("Authenticated as")) {
                             authed = true;
                             // Wait briefly for credentials.json flush to disk
@@ -611,12 +637,26 @@ public class MobileLibrespotEngine {
                             break;
                         }
                     }
-                } catch (Exception ignored) { }
+                } catch (Exception e) {
+                    recordDiag("WARN", "OAuth stderr reader ended: " + e.getMessage());
+                }
+                int exitCode = -999;
+                if (!authProc.isAlive()) {
+                    try { exitCode = authProc.exitValue(); } catch (Exception ignored) { }
+                }
+                File credsFile = new File(cacheDir, "credentials.json");
+                recordDiag(
+                    authed ? "INFO" : "WARN",
+                    "OAuth ended: authed=" + authed
+                        + " exit=" + (exitCode == -999 ? "alive" : exitCode)
+                        + " creds=" + (credsFile.exists() ? (credsFile.length() + "B") : "missing")
+                );
                 synchronized (MobileLibrespotEngine.this) {
                     oauthInProgress = false;
                     stopInternalLocked(false);
                     if (authed && desiredRunning) {
                         Log.i(TAG, "OAuth bootstrap succeeded! Launching native PCM engine...");
+                        recordDiag("INFO", "OAuth bootstrap succeeded; launching PCM engine");
                         consecutiveRestarts = 0;
                         launchProcessLocked(activeBitrateKbps);
                         bringAppToForeground();
@@ -627,6 +667,7 @@ public class MobileLibrespotEngine {
             oauthInProgress = false;
             lastStatus = "error: " + e.getMessage();
             Log.e(TAG, "OAuth bootstrap failed", e);
+            recordDiag("ERR", "OAuth bootstrap failed: " + e.getMessage());
             emitStatus();
         }
     }
@@ -637,22 +678,40 @@ public class MobileLibrespotEngine {
                 android.content.Intent i = new android.content.Intent(appContext, MainActivity.class);
                 i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP | android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
                 appContext.startActivity(i);
-            } catch (Exception ignored) { }
+            } catch (Exception e) {
+                recordDiag("WARN", "bringAppToForeground failed: " + e.getMessage());
+            }
         });
     }
 
     private void openAuthUrlInBrowser(String url) {
         mainHandler.post(() -> {
+            android.net.Uri uri = android.net.Uri.parse(url);
+            // Prefer Chrome when installed: Samsung Internet often stalls on Spotify OAuth -> 127.0.0.1 redirects.
             try {
-                android.content.Intent intent = new android.content.Intent(
-                    android.content.Intent.ACTION_VIEW,
-                    android.net.Uri.parse(url)
-                );
+                android.content.Intent chromeIntent = new android.content.Intent(android.content.Intent.ACTION_VIEW, uri);
+                chromeIntent.setPackage("com.android.chrome");
+                chromeIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (chromeIntent.resolveActivity(appContext.getPackageManager()) != null) {
+                    appContext.startActivity(chromeIntent);
+                    Log.i(TAG, "Opened Spotify native engine OAuth URL in Chrome");
+                    recordDiag("INFO", "Opened OAuth URL in com.android.chrome");
+                    return;
+                }
+            } catch (Exception e) {
+                recordDiag("WARN", "Chrome OAuth launch failed, falling back: " + e.getMessage());
+            }
+            try {
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW, uri);
                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                android.content.ComponentName target = intent.resolveActivity(appContext.getPackageManager());
                 appContext.startActivity(intent);
-                Log.i(TAG, "Opened Spotify native engine OAuth URL in browser");
+                String pkg = target != null ? target.getPackageName() : "default";
+                Log.i(TAG, "Opened Spotify native engine OAuth URL in browser: " + pkg);
+                recordDiag("INFO", "Opened OAuth URL in browser: " + pkg);
             } catch (Exception e) {
                 Log.e(TAG, "Failed to open OAuth URL in browser", e);
+                recordDiag("ERR", "Failed to open OAuth URL in browser: " + e.getMessage());
             }
         });
     }
