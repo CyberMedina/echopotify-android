@@ -274,6 +274,36 @@ public class MainActivity extends BridgeActivity {
         public boolean sendAudioEngineCommand(String cmdLine) {
             return audioEngine != null && audioEngine.sendCommand(cmdLine);
         }
+
+        @JavascriptInterface
+        public String getNativeAppVersionJson() {
+            try {
+                android.content.pm.PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+                String vName = pInfo.versionName != null ? pInfo.versionName : "1.0";
+                long vCode = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                    ? pInfo.getLongVersionCode()
+                    : pInfo.versionCode;
+                return "{\"versionName\":\"" + vName.replace("\"", "") + "\",\"versionCode\":" + vCode + "}";
+            } catch (Exception e) {
+                return "{\"versionName\":\"1.0\",\"versionCode\":1}";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openExternalUrl(String url) {
+            if (url == null) return false;
+            String clean = url.trim();
+            if (!clean.startsWith("https://") && !clean.startsWith("http://")) return false;
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(clean));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "openExternalUrl failed: " + e.getMessage());
+                return false;
+            }
+        }
     }
 
     private void startMediaNotificationService(
