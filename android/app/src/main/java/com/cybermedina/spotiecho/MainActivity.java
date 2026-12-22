@@ -606,6 +606,9 @@ public class MainActivity extends BridgeActivity {
         activeInstance = new WeakReference<>(this);
         applySystemBarsState();
         refreshNetworkState(true);
+        if (audioEngine != null && !isNetworkOffline && !audioEngine.isSpircReady()) {
+            audioEngine.onNetworkRestored();
+        }
         registerVolumeReceiver();
         pushSystemVolumeToJs(true);
     }

@@ -268,6 +268,21 @@ public class PlaybackNotificationService extends Service {
         });
     }
 
+    private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static volatile boolean isForegroundActive = false;
+    public static boolean isRunningInForeground() {
+        return isForegroundActive;
+    }
+    private final Runnable deferredDemoteForeground = () -> {
+        if (!curPlaying && isForegroundActive) {
+            try {
+                stopForeground(STOP_FOREGROUND_DETACH);
+                isForegroundActive = false;
+                android.util.Log.i("SpotiEchoMedia", "Demoted foreground service after 30s idle pause");
+            } catch (Exception ignored) { }
+        }
+    };
+
     private void publishNotification() {
         if (mediaSession == null) return;
 
@@ -340,18 +355,29 @@ public class PlaybackNotificationService extends Service {
 
         Notification notification = builder.build();
         try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (curPlaying) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                } else {
-                    startForeground(NOTIFICATION_ID, notification);
+                mainHandler.removeCallbacks(deferredDemoteForeground);
+                if (!isForegroundActive) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification);
+                    }
+                    isForegroundActive = true;
+                } else if (nm != null) {
+                    nm.notify(NOTIFICATION_ID, notification);
                 }
             } else {
-                stopForeground(STOP_FOREGROUND_DETACH);
-                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                 if (nm != null) nm.notify(NOTIFICATION_ID, notification);
+                // Keep ForegroundService active for 30s so background track transitions
+                // (end_of_track -> next track) never lose FGS priority on Android 12+/16!
+                mainHandler.removeCallbacks(deferredDemoteForeground);
+                if (isForegroundActive) {
+                    mainHandler.postDelayed(deferredDemoteForeground, 30_000L);
+                }
             }
-            android.util.Log.i("SpotiEchoMedia", "Notification published: " + curTitle + " playing=" + curPlaying + " liked=" + curLiked);
+            android.util.Log.i("SpotiEchoMedia", "Notification published: " + curTitle + " playing=" + curPlaying + " fgs=" + isForegroundActive);
         } catch (Exception e) {
             android.util.Log.e("SpotiEchoMedia", "Failed to publish notification", e);
         }
@@ -391,6 +417,8 @@ public class PlaybackNotificationService extends Service {
                 mediaSession.setActive(false);
             }
         } catch (Exception ignored) { }
+        mainHandler.removeCallbacks(deferredDemoteForeground);
+        isForegroundActive = false;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -402,6 +430,8 @@ public class PlaybackNotificationService extends Service {
 
     @Override
     public void onDestroy() {
+        mainHandler.removeCallbacks(deferredDemoteForeground);
+        isForegroundActive = false;
         unregisterBecomingNoisy();
         releasePowerAndWifiLocks();
         artExecutor.shutdownNow();

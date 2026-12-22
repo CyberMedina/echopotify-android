@@ -1183,7 +1183,7 @@ public class MobileLibrespotEngine {
             intent.putExtra(PlaybackNotificationService.EXTRA_IS_PLAYING, playing);
             intent.putExtra(PlaybackNotificationService.EXTRA_DURATION_MS, currentDurationMs);
             intent.putExtra(PlaybackNotificationService.EXTRA_POSITION_MS, Math.max(0L, posMs));
-            if (playing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (playing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !PlaybackNotificationService.isRunningInForeground()) {
                 androidx.core.content.ContextCompat.startForegroundService(appContext, intent);
             } else {
                 appContext.startService(intent);
