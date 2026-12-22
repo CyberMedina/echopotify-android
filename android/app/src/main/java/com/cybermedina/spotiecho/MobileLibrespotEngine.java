@@ -1410,7 +1410,9 @@ public class MobileLibrespotEngine {
                             engine.ensureAudioPlaying();
                             long pos = parseLongSafe(posStr, 0L);
                             long curComputed = engine.basePositionMs + (engine.pcmBytesSinceBase * 1000L) / BYTES_PER_SEC;
-                            if (trackChanged || Math.abs(pos - curComputed) > 350L) {
+                            boolean initialZeroAfterTrackStart = (!trackChanged && pos == 0L && engine.basePositionMs == 0L
+                                && curComputed > 0L && curComputed < 2500L);
+                            if (trackChanged || (!initialZeroAfterTrackStart && Math.abs(pos - curComputed) > 350L)) {
                                 engine.basePositionMs = pos;
                                 engine.pcmBytesSinceBase = 0L;
                             }
@@ -1440,7 +1442,14 @@ public class MobileLibrespotEngine {
                             engine.onEngineSeekConfirmed(pos);
                             engine.emitPlayerEvent(evt, engine.currentTrackId, pos, engine.currentDurationMs,
                                 "", "", "", "", "", "", "");
-                        } else if ("stopped".equals(evt) || "end_of_track".equals(evt)) {
+                        } else if ("end_of_track".equals(evt)) {
+                            // Gapless transition: librespot is already decoding the next track into the PCM pipe.
+                            // Never set explicitlyPaused or flush AudioTrack here — doing so makes PcmPump discard
+                            // 3-6s of the next track's opening PCM at CPU speed and permanently desyncs the clock!
+                            // If the queue has no next track, librespot emits "stopped" immediately after.
+                            engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, engine.currentDurationMs,
+                                "", "", "", "", "", "", "");
+                        } else if ("stopped".equals(evt)) {
                             engine.explicitlyPaused = true;
                             engine.isTrackPlaying = false;
                             engine.isTrackLoading = false;
