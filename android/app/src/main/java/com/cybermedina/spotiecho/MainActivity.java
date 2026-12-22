@@ -472,6 +472,21 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public boolean canInstallApkPackages() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    return getPackageManager().canRequestPackageInstalls();
+                } catch (Exception ignored) { }
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean downloadAndInstallApk(String downloadUrl, String versionName) {
+            return startInAppApkUpdate(downloadUrl, versionName);
+        }
+
+        @JavascriptInterface
         public String getNativeLogsText() {
             if (audioEngine == null) return "";
             return audioEngine.exportDiagnosticLogText();
@@ -1252,6 +1267,144 @@ public class MainActivity extends BridgeActivity {
             "{\"batteryPct\":%d,\"isCharging\":%b,\"isPowerSave\":%b,\"signalLevel\":%d,\"netType\":\"%s\",\"wifiLevel\":%d,\"cutoutDp\":%d}",
             batteryPct, isCharging, isPowerSave, signalLevel, netType, wifiLevel, cutoutDp
         );
+    }
+
+    private volatile boolean apkDownloadInProgress = false;
+
+    private void emitApkInstallProgress(String status, int pct, String detail) {
+        String safeStatus = status == null ? "" : status.replace("'", "");
+        String safeDetail = detail == null ? "" : detail.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+        String js = String.format(
+            Locale.US,
+            "(function(){ if(typeof window.onNativeApkInstallProgress==='function'){ window.onNativeApkInstallProgress({status:'%s',pct:%d,detail:'%s'}); } })()",
+            safeStatus, pct, safeDetail
+        );
+        evalJsOnUi(js);
+    }
+
+    private boolean startInAppApkUpdate(final String downloadUrl, final String versionName) {
+        if (downloadUrl == null || !downloadUrl.startsWith("https://github.com/CyberMedina/echopotify-android/releases/download/")) {
+            emitApkInstallProgress("error", 0, "URL de APK no autorizada");
+            return false;
+        }
+        if (apkDownloadInProgress) {
+            return true;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (!getPackageManager().canRequestPackageInstalls()) {
+                    emitApkInstallProgress("permission_required", 0, "Activa 'Instalar apps desconocidas' y vuelve a tocar Actualizar");
+                    runOnUiThread(() -> {
+                        try {
+                            Intent permIntent = new Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:" + getPackageName())
+                            );
+                            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(permIntent);
+                        } catch (Exception e) {
+                            emitApkInstallProgress("error", 0, "No se pudo abrir ajustes de instalación: " + e.getMessage());
+                        }
+                    });
+                    return false;
+                }
+            } catch (Exception ignored) { }
+        }
+
+        apkDownloadInProgress = true;
+        emitApkInstallProgress("downloading", 0, "Conectando…");
+
+        new Thread(() -> {
+            java.io.File outFile = null;
+            try {
+                java.io.File dir = new java.io.File(getCacheDir(), "apk_updates");
+                if (!dir.exists()) dir.mkdirs();
+                // Clean old cached APKs
+                java.io.File[] old = dir.listFiles();
+                if (old != null) {
+                    for (java.io.File f : old) {
+                        try { f.delete(); } catch (Exception ignored) { }
+                    }
+                }
+                String safeVer = (versionName != null ? versionName : "latest").replaceAll("[^0-9A-Za-z._-]", "");
+                if (safeVer.isEmpty()) safeVer = "latest";
+                outFile = new java.io.File(dir, "SpotiEcho-" + safeVer + ".apk");
+
+                String currentUrl = downloadUrl;
+                java.net.HttpURLConnection conn = null;
+                for (int hops = 0; hops < 6; hops++) {
+                    java.net.URL u = new java.net.URL(currentUrl);
+                    conn = (java.net.HttpURLConnection) u.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("User-Agent", "SpotiEcho-Android-Updater");
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) throw new java.io.IOException("Redirect vacío");
+                        currentUrl = loc;
+                        continue;
+                    }
+                    if (code != 200) {
+                        throw new java.io.IOException("HTTP " + code);
+                    }
+                    break;
+                }
+                if (conn == null) throw new java.io.IOException("No se pudo conectar");
+
+                long total = conn.getContentLengthLong();
+                long downloaded = 0L;
+                int lastPct = -1;
+                try (java.io.InputStream in = conn.getInputStream();
+                     java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        downloaded += n;
+                        int pct = total > 0 ? (int) Math.min(99, (downloaded * 100L) / total) : 0;
+                        if (pct >= lastPct + 4 || (lastPct < 0 && downloaded > 0)) {
+                            lastPct = pct;
+                            String mb = String.format(Locale.US, "%.1f MB", downloaded / (1024.0 * 1024.0));
+                            emitApkInstallProgress("downloading", pct, mb);
+                        }
+                    }
+                } finally {
+                    conn.disconnect();
+                }
+
+                if (outFile.length() < 1024 * 1024) {
+                    throw new java.io.IOException("Archivo APK incompleto (" + outFile.length() + " B)");
+                }
+
+                emitApkInstallProgress("installing", 100, "Abriendo instalador…");
+                final java.io.File apkToInstall = outFile;
+                runOnUiThread(() -> {
+                    try {
+                        android.net.Uri apkUri = androidx.core.content.FileProvider.getUriForFile(
+                            MainActivity.this,
+                            getPackageName() + ".fileprovider",
+                            apkToInstall
+                        );
+                        Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                        installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                        installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(installIntent);
+                    } catch (Exception e) {
+                        emitApkInstallProgress("error", 0, "Error abriendo instalador: " + e.getMessage());
+                    }
+                });
+            } catch (Exception e) {
+                android.util.Log.e("SpotiEcho", "In-app APK download failed", e);
+                emitApkInstallProgress("error", 0, e.getMessage() != null ? e.getMessage() : "Error de descarga");
+            } finally {
+                apkDownloadInProgress = false;
+            }
+        }, "spotiecho-apk-updater").start();
+        return true;
     }
 
     private void configureWebViewForSpotify() {
