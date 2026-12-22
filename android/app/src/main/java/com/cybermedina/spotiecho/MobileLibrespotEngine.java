@@ -6,6 +6,9 @@ import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -37,6 +40,7 @@ public class MobileLibrespotEngine {
     private static final int SAMPLE_RATE = 44100;
     private static final long BYTES_PER_SEC = 176400L; // 44100 Hz * 2 ch * 2 bytes
     private static final String CACHE_SIZE_LIMIT = "400M";
+    private static final long AUTO_RESUME_WINDOW_MS = 120_000L; // 2 min max auto-resume after network drop
 
     private static volatile MobileLibrespotEngine instance;
 
@@ -44,6 +48,10 @@ public class MobileLibrespotEngine {
     private final AudioManager audioManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final File cacheDir;
+    private ConnectivityManager engineConnectivityManager;
+    private ConnectivityManager.NetworkCallback engineNetworkCallback;
+    private volatile long activeNetworkHandle = -1L;
+    private volatile long lastAutoReconnectAtMs = 0L;
 
     private Process process;
     private java.io.BufferedWriter stdinWriter;
@@ -57,6 +65,7 @@ public class MobileLibrespotEngine {
     volatile boolean spircReady = false;
     volatile boolean desiredRunning = false;
     volatile String pendingReplayCmd = "";
+    volatile long pendingReplaySavedAtMs = 0L;
     volatile long lastLoadCmdAtMs = 0L;
     volatile String lastLoadCmd = "";
     volatile long pausedByFocusLossAtMs = 0L;
@@ -111,6 +120,7 @@ public class MobileLibrespotEngine {
                 pausedByTransientFocusLoss = false;
                 explicitlyPaused = true;
                 isTrackPlaying = false;
+                pendingReplayCmd = "";
                 pauseAndFlushAudio();
                 MainActivity.dispatchNativeMediaAction("pause", -1);
                 break;
@@ -124,6 +134,7 @@ public class MobileLibrespotEngine {
                     pausedByFocusLossAtMs = SystemClock.elapsedRealtime();
                     explicitlyPaused = true;
                     isTrackPlaying = false;
+                    pendingReplayCmd = "";
                     pauseAndFlushAudio();
                     MainActivity.dispatchNativeMediaAction("pause", -1);
                 }
@@ -179,6 +190,49 @@ public class MobileLibrespotEngine {
         }
         this.diagLogFile = new File(appContext.getCacheDir(), "native_diag.log");
         loadPreviousDiagTail();
+        registerNativeNetworkCallback();
+    }
+
+    private void registerNativeNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        try {
+            engineConnectivityManager = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (engineConnectivityManager == null) return;
+            Network initial = engineConnectivityManager.getActiveNetwork();
+            if (initial != null) {
+                activeNetworkHandle = initial.getNetworkHandle();
+            }
+            engineNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (network == null) return;
+                    long handle = network.getNetworkHandle();
+                    boolean networkChanged = (activeNetworkHandle != -1L && activeNetworkHandle != handle);
+                    activeNetworkHandle = handle;
+                    if (!desiredRunning) return;
+                    if (!isRunning() || (!spircReady && !oauthInProgress)) {
+                        Log.i(TAG, "Native NetworkCallback onAvailable (changed=" + networkChanged + ") -> reconnecting librespot");
+                        recordDiag("INFO", "Network available in service -> reconnecting");
+                        onNetworkRestored();
+                    }
+                }
+            };
+            engineConnectivityManager.registerDefaultNetworkCallback(engineNetworkCallback);
+        } catch (Exception e) {
+            Log.w(TAG, "registerNativeNetworkCallback failed: " + e.getMessage());
+        }
+    }
+
+    private boolean hasActiveInternet() {
+        try {
+            if (engineConnectivityManager == null) return false;
+            Network active = engineConnectivityManager.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities caps = engineConnectivityManager.getNetworkCapabilities(active);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private void loadPreviousDiagTail() {
@@ -409,6 +463,9 @@ public class MobileLibrespotEngine {
         if (clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|")) {
             lastLoadCmd = clean;
             lastLoadCmdAtMs = SystemClock.elapsedRealtime();
+            pendingReplayCmd = "";
+        } else if ("PAUSE".equals(clean)) {
+            pendingReplayCmd = "";
         }
         synchronized (stdinLock) {
             if (stdinWriter == null) return false;
@@ -423,6 +480,93 @@ public class MobileLibrespotEngine {
                 return false;
             }
         }
+    }
+
+    long computeCurrentPositionMs() {
+        long now = SystemClock.elapsedRealtime();
+        boolean pcmFlowing = isTrackPlaying && !isTrackLoading && pcmBytesSinceBase > 0L
+            && (now - lastPcmWriteRealtimeMs) < 450L;
+        if (pcmBytesSinceBase <= 0L) {
+            return Math.max(0L, basePositionMs);
+        }
+        long sinceWrite = pcmFlowing ? Math.min(120L, Math.max(0L, now - lastPcmWriteRealtimeMs)) : 0L;
+        long writtenMs = (pcmBytesSinceBase * 1000L) / BYTES_PER_SEC + sinceWrite;
+        long pipelineLatencyMs = (audioTrackBufBytes * 1000L) / BYTES_PER_SEC + 30L;
+        return Math.max(0L, basePositionMs + Math.max(0L, writtenMs - pipelineLatencyMs));
+    }
+
+    void savePendingResumeIfPlaying(String reason) {
+        long now = SystemClock.elapsedRealtime();
+        if (explicitlyPaused) return;
+        if (pendingReplayCmd != null && !pendingReplayCmd.isEmpty() && (now - pendingReplaySavedAtMs) < 5_000L) {
+            return;
+        }
+        if (!lastLoadCmd.isEmpty() && (now - lastLoadCmdAtMs) < 10_000L) {
+            pendingReplayCmd = lastLoadCmd;
+            pendingReplaySavedAtMs = now;
+            Log.w(TAG, "Saved recent LOAD command to replay after " + reason);
+            return;
+        }
+        if (!(isTrackPlaying || isTrackLoading)) return;
+        String tid = currentTrackId == null ? "" : currentTrackId.trim();
+        if (tid.isEmpty()) return;
+        long resumePos = computeCurrentPositionMs();
+        if (currentDurationMs > 4_000L && resumePos >= currentDurationMs - 3_000L) {
+            return;
+        }
+        String trackUri = tid.startsWith("spotify:track:") ? tid : ("spotify:track:" + tid);
+        String cmd = "LOAD_TRACKS|" + trackUri + "|" + resumePos;
+        if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_CONTEXT|")) {
+            String[] p = lastLoadCmd.split("\\|", -1);
+            if (p.length >= 2 && !p[1].isEmpty()) {
+                String shuf = p.length >= 5 ? p[4] : "";
+                cmd = "LOAD_CONTEXT|" + p[1] + "|" + trackUri + "|" + resumePos + "|" + shuf;
+            }
+        } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_TRACKS|")) {
+            String[] p = lastLoadCmd.split("\\|", -1);
+            if (p.length >= 2 && p[1].startsWith(trackUri)) {
+                cmd = "LOAD_TRACKS|" + p[1] + "|" + resumePos;
+            }
+        }
+        pendingReplayCmd = cmd;
+        pendingReplaySavedAtMs = now;
+        recordDiag("INFO", "Saved auto-resume (" + reason + ") at " + (resumePos / 1000L) + "s");
+        Log.i(TAG, "Saved auto-resume after " + reason + " at " + resumePos + "ms");
+    }
+
+    void replayPendingResumeIfValid() {
+        final String toReplay = pendingReplayCmd;
+        final long savedAt = pendingReplaySavedAtMs;
+        if (toReplay == null || toReplay.isEmpty()) return;
+        pendingReplayCmd = "";
+        pendingReplaySavedAtMs = 0L;
+        if (explicitlyPaused) return;
+        long ageMs = SystemClock.elapsedRealtime() - savedAt;
+        if (ageMs > AUTO_RESUME_WINDOW_MS) {
+            Log.i(TAG, "Discarding stale auto-resume command (" + (ageMs / 1000L) + "s old)");
+            return;
+        }
+        recordDiag("INFO", "Spirc ready -> auto-resuming track (" + (ageMs / 1000L) + "s after drop)");
+        Log.i(TAG, "Spirc reconnected -> replaying auto-resume command!");
+        mainHandler.postDelayed(() -> {
+            if (!explicitlyPaused && isSpircReady()) {
+                sendCommand(toReplay);
+            }
+        }, 250L);
+    }
+
+    void scheduleFastReconnectIfOnline() {
+        if (!desiredRunning || oauthInProgress) return;
+        long now = SystemClock.elapsedRealtime();
+        if ((now - lastAutoReconnectAtMs) < 6_000L) return;
+        if (!hasActiveInternet()) return;
+        lastAutoReconnectAtMs = now;
+        mainHandler.postDelayed(() -> {
+            if (desiredRunning && !spircReady && !oauthInProgress && hasActiveInternet()) {
+                recordDiag("INFO", "Fast reconnect triggered while online");
+                onNetworkRestored();
+            }
+        }, 1200L);
     }
 
     private void stopInternalLocked(boolean notify) {
@@ -1242,10 +1386,8 @@ public class MobileLibrespotEngine {
                             engine.spircReady = false;
                             engine.recordDiag("WARN", "session_disconnected (lastLoad=" + engine.lastLoadCmd + ")");
                             engine.emitNativeErrorEvent("session_disconnected", "Librespot session disconnected");
-                            if (!engine.lastLoadCmd.isEmpty() && (SystemClock.elapsedRealtime() - engine.lastLoadCmdAtMs) < 10_000L) {
-                                engine.pendingReplayCmd = engine.lastLoadCmd;
-                                Log.w(TAG, "Saved pending LOAD command to replay after reconnect");
-                            }
+                            engine.savePendingResumeIfPlaying("session_disconnected");
+                            engine.scheduleFastReconnectIfOnline();
                         } else if ("shuffle_changed".equals(evt) || "repeat_changed".equals(evt)) {
                             engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, 0L,
                                 "", "", "", "", shuffle, repeat, repeatTrack);
@@ -1269,23 +1411,20 @@ public class MobileLibrespotEngine {
                         engine.recordDiag("WARN", line);
                         engine.emitNativeErrorEvent("connection_lost", line);
                         engine.spircReady = false;
-                        if (!engine.lastLoadCmd.isEmpty() && (SystemClock.elapsedRealtime() - engine.lastLoadCmdAtMs) < 10_000L) {
-                            engine.pendingReplayCmd = engine.lastLoadCmd;
+                        engine.savePendingResumeIfPlaying("connection_lost");
+                        if (line.contains("Spirc shut down unexpectedly") || line.contains("Connection to server closed")) {
+                            engine.scheduleFastReconnectIfOnline();
                         }
                     } else if (line.contains("active device is <>") || (line.contains("spirc") && line.contains("active device is") && !line.contains("unexpected"))) {
                         engine.consecutiveRestarts = 0;
                         engine.credentialsVerified = true;
                         engine.spircReady = true;
-                        final String toReplay = engine.pendingReplayCmd;
-                        if (toReplay != null && !toReplay.isEmpty()) {
-                            engine.pendingReplayCmd = "";
-                            Log.i(TAG, "Spirc reconnected -> replaying dropped LOAD command!");
-                            engine.mainHandler.postDelayed(() -> engine.sendCommand(toReplay), 250L);
-                        }
+                        engine.replayPendingResumeIfValid();
                     } else if (line.contains("Spirc") || (line.contains("spirc") && !line.contains("ERROR") && !line.contains("error") && !line.contains("unexpected"))) {
                         engine.consecutiveRestarts = 0;
                         engine.credentialsVerified = true;
                         engine.spircReady = true;
+                        engine.replayPendingResumeIfValid();
                     } else if (line.contains("Loading <")) {
                         engine.recordDiag("INFO", line);
                         engine.consecutiveRestarts = 0;
