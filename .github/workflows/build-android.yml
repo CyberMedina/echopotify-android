@@ -59,6 +59,7 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - run: npx cap sync android
 
       - name: Setup Rust toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
