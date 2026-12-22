@@ -1,0 +1,4 @@
+[submodule "native/librespot"]
+	path = native/librespot
+	url = https://github.com/CyberMedina/librespot.git
+	branch = spotiecho
