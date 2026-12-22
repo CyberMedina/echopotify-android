@@ -53,6 +53,7 @@ public class MainActivity extends BridgeActivity {
     private static WeakReference<MainActivity> activeInstance = new WeakReference<>(null);
 
     private volatile boolean webContentReady = false;
+    private volatile boolean currentImmersive = false;
     private volatile boolean currentLightIcons = false;
     private volatile boolean isNetworkOffline = false;
     private volatile boolean isNetworkMetered = false;
@@ -267,6 +268,7 @@ public class MainActivity extends BridgeActivity {
     private class NativeSystemBarsBridge {
         @JavascriptInterface
         public void setImmersive(boolean immersive, boolean lightStatusBarIcons) {
+            currentImmersive = immersive;
             currentLightIcons = lightStatusBarIcons;
             runOnUiThread(MainActivity.this::applySystemBarsState);
         }
@@ -1131,7 +1133,14 @@ public class MainActivity extends BridgeActivity {
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
         if (controller == null) return;
 
-        controller.show(WindowInsetsCompat.Type.systemBars());
+        controller.setSystemBarsBehavior(
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        );
+        if (currentImmersive) {
+            controller.hide(WindowInsetsCompat.Type.systemBars());
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars());
+        }
         controller.setAppearanceLightStatusBars(currentLightIcons);
         controller.setAppearanceLightNavigationBars(currentLightIcons);
     }
