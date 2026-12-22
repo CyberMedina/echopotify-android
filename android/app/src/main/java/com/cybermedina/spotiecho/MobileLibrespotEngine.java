@@ -73,6 +73,13 @@ public class MobileLibrespotEngine {
     private volatile boolean oauthInProgress = false;
     private volatile boolean credentialsVerified = false;
 
+    // Persistent native diagnostic ring buffer (survives WebView reloads & crashes)
+    private static final int DIAG_MAX_LINES = 300;
+    private static final long DIAG_MAX_FILE_BYTES = 120 * 1024L;
+    private final Object diagLock = new Object();
+    private final java.util.ArrayDeque<String> diagRing = new java.util.ArrayDeque<>(DIAG_MAX_LINES + 4);
+    private final File diagLogFile;
+
     // Hardware-synced PCM playback clock state
     volatile String currentTrackId = "";
     volatile String currentTrackName = "";
@@ -170,6 +177,94 @@ public class MobileLibrespotEngine {
         if (!this.cacheDir.exists()) {
             this.cacheDir.mkdirs();
         }
+        this.diagLogFile = new File(appContext.getCacheDir(), "native_diag.log");
+        loadPreviousDiagTail();
+    }
+
+    private void loadPreviousDiagTail() {
+        synchronized (diagLock) {
+            if (diagLogFile == null || !diagLogFile.exists()) return;
+            try (BufferedReader br = new BufferedReader(new java.io.FileReader(diagLogFile))) {
+                String l;
+                while ((l = br.readLine()) != null) {
+                    if (diagRing.size() >= DIAG_MAX_LINES) diagRing.pollFirst();
+                    diagRing.addLast(l);
+                }
+            } catch (Exception ignored) { }
+        }
+    }
+
+    void recordDiag(String level, String msg) {
+        if (msg == null || msg.isEmpty()) return;
+        if (msg.contains("skipping junk") || msg.contains("invalid mpeg audio header")) return;
+        String clean = msg.length() > 360 ? (msg.substring(0, 360) + "...") : msg;
+        String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+            .format(new java.util.Date());
+        String entry = ts + " [" + level + "] " + clean;
+        synchronized (diagLock) {
+            if (diagRing.size() >= DIAG_MAX_LINES) diagRing.pollFirst();
+            diagRing.addLast(entry);
+            try {
+                if (diagLogFile.exists() && diagLogFile.length() > DIAG_MAX_FILE_BYTES) {
+                    try (FileWriter fw = new FileWriter(diagLogFile, false)) {
+                        for (String row : diagRing) {
+                            fw.write(row);
+                            fw.write('\n');
+                        }
+                    }
+                } else {
+                    try (FileWriter fw = new FileWriter(diagLogFile, true)) {
+                        fw.write(entry);
+                        fw.write('\n');
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+    }
+
+    public String exportDiagnosticLogText() {
+        StringBuilder sb = new StringBuilder(8192);
+        sb.append("=== Native Android & Librespot Engine ===\n");
+        sb.append("Device: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
+          .append(" (Android ").append(Build.VERSION.RELEASE).append(" / API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("State: running=").append(running)
+          .append(" spircReady=").append(spircReady)
+          .append(" status=").append(lastStatus)
+          .append(" bitrate=").append(activeBitrateKbps).append("k")
+          .append(" focus=").append(hasAudioFocus)
+          .append(" restarts=").append(consecutiveRestarts).append("\n");
+        sb.append("Track: ").append(currentTrackName).append(" (").append(currentTrackId).append(")\n");
+        sb.append("-----------------------------------------\n");
+        synchronized (diagLock) {
+            for (String row : diagRing) {
+                sb.append(row).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    public void clearDiagnosticLogs() {
+        synchronized (diagLock) {
+            diagRing.clear();
+            try {
+                if (diagLogFile != null && diagLogFile.exists()) {
+                    diagLogFile.delete();
+                }
+            } catch (Exception ignored) { }
+        }
+    }
+
+    void emitNativeErrorEvent(String code, String detail) {
+        EngineListener l = listener;
+        if (l == null) return;
+        String safeDetail = detail != null && detail.length() > 280 ? detail.substring(0, 280) : (detail != null ? detail : "");
+        String json = "{\"event\":\"native_error\","
+            + "\"code\":\"" + jsonEscape(code) + "\","
+            + "\"trackId\":\"" + jsonEscape(currentTrackId) + "\","
+            + "\"message\":\"" + jsonEscape(safeDetail) + "\"}";
+        try {
+            l.onPlayerEvent(json);
+        } catch (Exception ignored) { }
     }
 
     public void setListener(EngineListener listener) {
@@ -1067,8 +1162,13 @@ public class MobileLibrespotEngine {
                             engine.emitPlayerEvent(evt, engine.currentTrackId, 0L, engine.currentDurationMs,
                                 "", "", "", "", "", "", "");
                             engine.applyPendingBitrateIfIdle();
+                        } else if ("unavailable".equals(evt)) {
+                            engine.recordDiag("ERR", "track_unavailable: " + trk);
+                            engine.emitNativeErrorEvent("track_unavailable", "Track unavailable: " + trk);
                         } else if ("session_disconnected".equals(evt)) {
                             engine.spircReady = false;
+                            engine.recordDiag("WARN", "session_disconnected (lastLoad=" + engine.lastLoadCmd + ")");
+                            engine.emitNativeErrorEvent("session_disconnected", "Librespot session disconnected");
                             if (!engine.lastLoadCmd.isEmpty() && (SystemClock.elapsedRealtime() - engine.lastLoadCmdAtMs) < 10_000L) {
                                 engine.pendingReplayCmd = engine.lastLoadCmd;
                                 Log.w(TAG, "Saved pending LOAD command to replay after reconnect");
@@ -1081,15 +1181,20 @@ public class MobileLibrespotEngine {
                     }
 
                     if (line.contains("INVALID_CREDENTIALS")) {
+                        engine.recordDiag("ERR", line);
+                        engine.emitNativeErrorEvent("invalid_credentials", line);
                         engine.lastStatus = "needs_auth";
                         engine.handleInvalidCredentials();
                         engine.emitStatus();
                     } else if (line.contains("Authenticated as")) {
+                        engine.recordDiag("INFO", line);
                         engine.lastStatus = "ready";
                         engine.emitStatus();
                     } else if (line.contains("Connection to server closed")
                             || line.contains("Spirc shut down unexpectedly")
                             || line.contains("No address associated with hostname")) {
+                        engine.recordDiag("WARN", line);
+                        engine.emitNativeErrorEvent("connection_lost", line);
                         engine.spircReady = false;
                         if (!engine.lastLoadCmd.isEmpty() && (SystemClock.elapsedRealtime() - engine.lastLoadCmdAtMs) < 10_000L) {
                             engine.pendingReplayCmd = engine.lastLoadCmd;
@@ -1109,11 +1214,16 @@ public class MobileLibrespotEngine {
                         engine.credentialsVerified = true;
                         engine.spircReady = true;
                     } else if (line.contains("Loading <")) {
+                        engine.recordDiag("INFO", line);
                         engine.consecutiveRestarts = 0;
                         engine.credentialsVerified = true;
                         engine.spircReady = true;
                         engine.lastStatus = "playing";
+                    } else if (line.contains("WARN")) {
+                        engine.recordDiag("WARN", line);
                     } else if (line.contains("ERROR") || line.contains("error")) {
+                        engine.recordDiag("ERR", line);
+                        engine.emitNativeErrorEvent("librespot_error", line);
                         engine.lastStatus = "error: " + line;
                         engine.emitStatus();
                     }

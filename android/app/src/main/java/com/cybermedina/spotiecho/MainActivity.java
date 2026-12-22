@@ -300,7 +300,38 @@ public class MainActivity extends BridgeActivity {
                 startActivity(i);
                 return true;
             } catch (Exception e) {
-                Log.w(TAG, "openExternalUrl failed: " + e.getMessage());
+                android.util.Log.w("SpotiEcho", "openExternalUrl failed: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getNativeLogsText() {
+            if (audioEngine == null) return "";
+            return audioEngine.exportDiagnosticLogText();
+        }
+
+        @JavascriptInterface
+        public void clearNativeLogs() {
+            if (audioEngine != null) {
+                audioEngine.clearDiagnosticLogs();
+            }
+        }
+
+        @JavascriptInterface
+        public boolean shareDiagnosticReport(String fullText) {
+            if (fullText == null || fullText.isEmpty()) return false;
+            try {
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/plain");
+                send.putExtra(Intent.EXTRA_SUBJECT, "SpotiEcho Diagnostic Report");
+                send.putExtra(Intent.EXTRA_TEXT, fullText);
+                Intent chooser = Intent.createChooser(send, "Compartir reporte de diagnóstico");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(chooser);
+                return true;
+            } catch (Exception e) {
+                android.util.Log.w("SpotiEcho", "shareDiagnosticReport failed: " + e.getMessage());
                 return false;
             }
         }
