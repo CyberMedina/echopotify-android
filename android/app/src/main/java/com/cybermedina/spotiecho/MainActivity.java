@@ -54,6 +54,7 @@ public class MainActivity extends BridgeActivity {
 
     private volatile boolean webContentReady = false;
     private volatile boolean currentImmersive = false;
+    private volatile boolean currentHideStatusBarOnly = false;
     private volatile boolean currentLightIcons = false;
     private volatile boolean isNetworkOffline = false;
     private volatile boolean isNetworkMetered = false;
@@ -271,6 +272,17 @@ public class MainActivity extends BridgeActivity {
             currentImmersive = immersive;
             currentLightIcons = lightStatusBarIcons;
             runOnUiThread(MainActivity.this::applySystemBarsState);
+        }
+
+        @JavascriptInterface
+        public void setIosStatusBarMode(boolean enabled) {
+            currentHideStatusBarOnly = enabled;
+            runOnUiThread(MainActivity.this::applySystemBarsState);
+        }
+
+        @JavascriptInterface
+        public String getSystemStatusJson() {
+            return buildSystemStatusJson();
         }
 
         @JavascriptInterface
@@ -1138,11 +1150,108 @@ public class MainActivity extends BridgeActivity {
         );
         if (currentImmersive) {
             controller.hide(WindowInsetsCompat.Type.systemBars());
+        } else if (currentHideStatusBarOnly) {
+            controller.hide(WindowInsetsCompat.Type.statusBars());
+            controller.show(WindowInsetsCompat.Type.navigationBars());
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars());
         }
         controller.setAppearanceLightStatusBars(currentLightIcons);
         controller.setAppearanceLightNavigationBars(currentLightIcons);
+    }
+
+    private String buildSystemStatusJson() {
+        int batteryPct = 100;
+        boolean isCharging = false;
+        boolean isPowerSave = false;
+        int signalLevel = 4;
+        String netType = "wifi";
+        int wifiLevel = 3;
+        int cutoutDp = 34;
+
+        try {
+            IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            Intent bat = registerReceiver(null, ifilter);
+            if (bat != null) {
+                int level = bat.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+                int scale = bat.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+                if (level >= 0 && scale > 0) {
+                    batteryPct = Math.max(0, Math.min(100, Math.round((level * 100f) / scale)));
+                }
+                int status = bat.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
+                isCharging = (status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == android.os.BatteryManager.BATTERY_STATUS_FULL);
+            }
+        } catch (Exception ignored) { }
+
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                isPowerSave = pm.isPowerSaveMode();
+            }
+        } catch (Exception ignored) { }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                if (tm != null) {
+                    android.telephony.SignalStrength ss = tm.getSignalStrength();
+                    if (ss != null) {
+                        signalLevel = Math.max(0, Math.min(4, ss.getLevel()));
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+
+        try {
+            if (connectivityManager != null) {
+                Network active = connectivityManager.getActiveNetwork();
+                NetworkCapabilities caps = active != null ? connectivityManager.getNetworkCapabilities(active) : null;
+                if (caps == null) {
+                    netType = "none";
+                    wifiLevel = 0;
+                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    netType = "wifi";
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        int rssi = caps.getSignalStrength();
+                        if (rssi != Integer.MIN_VALUE && rssi < 0) {
+                            wifiLevel = rssi >= -60 ? 3 : (rssi >= -72 ? 2 : 1);
+                        }
+                    }
+                } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    int downKbps = caps.getLinkDownstreamBandwidthKbps();
+                    netType = downKbps >= 50000 ? "5G" : "LTE";
+                } else {
+                    netType = "none";
+                }
+            }
+        } catch (Exception ignored) { }
+
+        try {
+            Window w = getWindow();
+            if (w != null && w.getDecorView() != null) {
+                android.view.WindowInsets rootInsets = w.getDecorView().getRootWindowInsets();
+                float density = getResources().getDisplayMetrics().density;
+                if (rootInsets != null && density > 0f) {
+                    int topPx = 0;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && rootInsets.getDisplayCutout() != null) {
+                        topPx = rootInsets.getDisplayCutout().getSafeInsetTop();
+                    }
+                    if (topPx <= 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        topPx = rootInsets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top;
+                    }
+                    if (topPx > 0) {
+                        cutoutDp = Math.max(24, Math.min(54, Math.round(topPx / density)));
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+
+        return String.format(
+            Locale.US,
+            "{\"batteryPct\":%d,\"isCharging\":%b,\"isPowerSave\":%b,\"signalLevel\":%d,\"netType\":\"%s\",\"wifiLevel\":%d,\"cutoutDp\":%d}",
+            batteryPct, isCharging, isPowerSave, signalLevel, netType, wifiLevel, cutoutDp
+        );
     }
 
     private void configureWebViewForSpotify() {
