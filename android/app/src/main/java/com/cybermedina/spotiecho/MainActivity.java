@@ -8,6 +8,7 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.net.ConnectivityManager;
@@ -25,7 +26,9 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.view.HapticFeedbackConstants;
+import android.view.PixelCopy;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
@@ -37,6 +40,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -70,7 +75,13 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean isNetworkOffline = false;
     private volatile boolean isNetworkMetered = false;
     private volatile boolean isNetworkSaveData = false;
+    private volatile boolean awaitingMicPermission = false;
     private volatile String currentNetworkJson = "{\"type\":\"unknown\",\"isMetered\":false,\"online\":true,\"saveData\":false,\"downstreamKbps\":0}";
+
+    private ImageView resumeSnapshotView;
+    private Bitmap resumeSnapshotBitmap;
+    private long resumeVisualStateReqId = 100L;
+    private Runnable snapshotHideFallback;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private OtaBundleManager otaManager;
@@ -589,6 +600,7 @@ public class MainActivity extends BridgeActivity {
     private void startVoiceSearchInternal(String langTag) {
         pendingVoiceLang = (langTag != null && !langTag.isEmpty()) ? langTag : "es-419";
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            awaitingMicPermission = true;
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             return;
         }
@@ -716,6 +728,7 @@ public class MainActivity extends BridgeActivity {
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_RECORD_AUDIO) {
+            awaitingMicPermission = false;
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted) {
                 mainHandler.post(() -> launchSpeechRecognizerOnUi(pendingVoiceLang));
@@ -800,12 +813,125 @@ public class MainActivity extends BridgeActivity {
         }, 3500);
     }
 
+    private void ensureResumeSnapshotView() {
+        if (resumeSnapshotView != null) return;
+        ViewGroup content = findViewById(android.R.id.content);
+        if (content == null) return;
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.FIT_XY);
+        iv.setVisibility(View.GONE);
+        iv.setClickable(false);
+        iv.setFocusable(false);
+        iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        content.addView(iv, lp);
+        resumeSnapshotView = iv;
+    }
+
+    private void captureLastFrameSnapshot() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        if (!webContentReady || isFinishing() || isDestroyed()) return;
+        Window window = getWindow();
+        View decor = window != null ? window.getDecorView() : null;
+        if (window == null || decor == null) return;
+        int w = decor.getWidth();
+        int h = decor.getHeight();
+        if (w < 64 || h < 64) return;
+        // 0.75x scale keeps snapshot sharp while taking <6ms and minimal RAM
+        int sw = Math.max(64, (w * 3) / 4);
+        int sh = Math.max(64, (h * 3) / 4);
+        try {
+            final Bitmap bmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.RGB_565);
+            PixelCopy.request(window, bmp, copyResult -> {
+                if (copyResult == PixelCopy.SUCCESS && !isFinishing() && !isDestroyed()) {
+                    if (activityInForeground) {
+                        bmp.recycle();
+                        return;
+                    }
+                    ensureResumeSnapshotView();
+                    if (resumeSnapshotView != null) {
+                        Bitmap prev = resumeSnapshotBitmap;
+                        resumeSnapshotBitmap = bmp;
+                        resumeSnapshotView.animate().cancel();
+                        resumeSnapshotView.setAlpha(1f);
+                        resumeSnapshotView.setImageBitmap(bmp);
+                        resumeSnapshotView.setVisibility(View.VISIBLE);
+                        resumeSnapshotView.bringToFront();
+                        if (prev != null && !prev.isRecycled()) {
+                            prev.recycle();
+                        }
+                    } else {
+                        bmp.recycle();
+                    }
+                } else {
+                    bmp.recycle();
+                }
+            }, mainHandler);
+        } catch (Exception ignored) { }
+    }
+
+    private void hideResumeSnapshotAnimated() {
+        if (snapshotHideFallback != null) {
+            mainHandler.removeCallbacks(snapshotHideFallback);
+            snapshotHideFallback = null;
+        }
+        if (resumeSnapshotView == null || resumeSnapshotView.getVisibility() != View.VISIBLE) return;
+        resumeSnapshotView.animate().cancel();
+        resumeSnapshotView.animate()
+            .alpha(0f)
+            .setDuration(85L)
+            .withEndAction(() -> {
+                if (resumeSnapshotView != null) {
+                    resumeSnapshotView.setVisibility(View.GONE);
+                    resumeSnapshotView.setImageDrawable(null);
+                }
+                if (resumeSnapshotBitmap != null && !resumeSnapshotBitmap.isRecycled()) {
+                    resumeSnapshotBitmap.recycle();
+                    resumeSnapshotBitmap = null;
+                }
+            })
+            .start();
+    }
+
+    private void revealWebViewAfterSnapshot() {
+        if (resumeSnapshotView == null || resumeSnapshotView.getVisibility() != View.VISIBLE) return;
+        if (snapshotHideFallback != null) {
+            mainHandler.removeCallbacks(snapshotHideFallback);
+            snapshotHideFallback = null;
+        }
+        snapshotHideFallback = this::hideResumeSnapshotAnimated;
+        mainHandler.postDelayed(snapshotHideFallback, 340L);
+
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        if (webView != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            final long reqId = ++resumeVisualStateReqId;
+            try {
+                webView.postVisualStateCallback(reqId, new WebView.VisualStateCallback() {
+                    @Override
+                    public void onComplete(long requestId) {
+                        if (requestId == reqId) {
+                            mainHandler.post(() -> hideResumeSnapshotAnimated());
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                hideResumeSnapshotAnimated();
+            }
+        } else {
+            hideResumeSnapshotAnimated();
+        }
+    }
+
     @Override
     public void onResume() {
         super.onResume();
         activityInForeground = true;
         activeInstance = new WeakReference<>(this);
         applySystemBarsState();
+        revealWebViewAfterSnapshot();
         refreshNetworkState(true);
         if (audioEngine != null && !isNetworkOffline && !audioEngine.isSpircReady()) {
             audioEngine.onNetworkRestored();
@@ -817,7 +943,10 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         activityInForeground = false;
-        stopVoiceSearchInternal(true);
+        if (!awaitingMicPermission) {
+            stopVoiceSearchInternal(true);
+            captureLastFrameSnapshot();
+        }
         unregisterVolumeReceiver();
         super.onPause();
     }
@@ -832,6 +961,18 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        if (snapshotHideFallback != null) {
+            mainHandler.removeCallbacks(snapshotHideFallback);
+            snapshotHideFallback = null;
+        }
+        if (resumeSnapshotView != null) {
+            resumeSnapshotView.setImageDrawable(null);
+            resumeSnapshotView = null;
+        }
+        if (resumeSnapshotBitmap != null && !resumeSnapshotBitmap.isRecycled()) {
+            resumeSnapshotBitmap.recycle();
+            resumeSnapshotBitmap = null;
+        }
         stopVoiceSearchInternal(false);
         dismissOAuthDialogInternal();
         unregisterVolumeReceiver();
@@ -1355,6 +1496,7 @@ public class MainActivity extends BridgeActivity {
     private void configureWindow() {
         Window window = getWindow();
         if (window == null) return;
+        window.setBackgroundDrawable(new ColorDrawable(Color.parseColor("#0c0f14")));
         WindowCompat.setDecorFitsSystemWindows(window, false);
         window.setStatusBarColor(Color.TRANSPARENT);
         window.setNavigationBarColor(Color.TRANSPARENT);

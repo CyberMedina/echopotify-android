@@ -456,11 +456,33 @@ public class MobileLibrespotEngine {
     }
 
     public boolean sendCommand(String cmdLine) {
-        if (!isSpircReady() || cmdLine == null || cmdLine.trim().isEmpty()) {
+        if (cmdLine == null || cmdLine.trim().isEmpty()) {
             return false;
         }
         String clean = cmdLine.replace("\r", "").replace("\n", "").trim();
-        if (clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|") || clean.startsWith("LOAD_RADIO|")) {
+        boolean isLoadCmd = clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|") || clean.startsWith("LOAD_RADIO|");
+        if (!isSpircReady()) {
+            if ("PAUSE".equals(clean)) {
+                explicitlyPaused = true;
+                pendingReplayCmd = "";
+                return true;
+            }
+            if (isLoadCmd && desiredRunning && !oauthInProgress) {
+                explicitlyPaused = false;
+                lastLoadCmd = clean;
+                lastLoadCmdAtMs = SystemClock.elapsedRealtime();
+                pendingReplayCmd = clean;
+                pendingReplaySavedAtMs = lastLoadCmdAtMs;
+                recordDiag("INFO", "Queued playback command while reconnecting");
+                Log.i(TAG, "[IPC QUEUED -> waiting Spirc] " + (clean.length() > 96 ? clean.substring(0, 96) + "..." : clean));
+                if (!isRunning()) {
+                    onNetworkRestored();
+                }
+                return true;
+            }
+            return false;
+        }
+        if (isLoadCmd) {
             explicitlyPaused = false;
             lastLoadCmd = clean;
             lastLoadCmdAtMs = SystemClock.elapsedRealtime();
