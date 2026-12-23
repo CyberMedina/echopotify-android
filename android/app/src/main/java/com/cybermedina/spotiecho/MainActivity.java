@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -20,6 +21,9 @@ import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
@@ -46,6 +50,7 @@ import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Locale;
 
 public class MainActivity extends BridgeActivity {
@@ -86,6 +91,11 @@ public class MainActivity extends BridgeActivity {
     private volatile long lastAppVolumeSetMs = 0L;
     private android.app.Dialog oauthDialog;
     private WebView oauthWebView;
+    private static final int REQ_RECORD_AUDIO = 9201;
+    private SpeechRecognizer speechRecognizer;
+    private volatile boolean voiceListening = false;
+    private volatile long lastVoiceRmsMs = 0L;
+    private String pendingVoiceLang = "es-419";
 
     public static boolean showInAppOAuthDialog(final String url, final MobileLibrespotEngine engine) {
         final MainActivity act = activeInstance.get();
@@ -522,6 +532,197 @@ public class MainActivity extends BridgeActivity {
                 return false;
             }
         }
+
+        @JavascriptInterface
+        public boolean isVoiceSearchAvailable() {
+            try {
+                return SpeechRecognizer.isRecognitionAvailable(MainActivity.this);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean startVoiceSearch(String langTag) {
+            final String safeLang = (langTag != null && !langTag.trim().isEmpty()) ? langTag.trim() : "es-419";
+            if (!SpeechRecognizer.isRecognitionAvailable(MainActivity.this)) {
+                return false;
+            }
+            mainHandler.post(() -> startVoiceSearchInternal(safeLang));
+            return true;
+        }
+
+        @JavascriptInterface
+        public void stopVoiceSearch() {
+            mainHandler.post(() -> stopVoiceSearchInternal(false));
+        }
+    }
+
+    private void emitVoiceEvent(String event, String text, double level, String message) {
+        StringBuilder sb = new StringBuilder("{\"event\":\"").append(escapeJsSingle(event)).append("\"");
+        if (text != null) sb.append(",\"text\":\"").append(escapeJsSingle(text)).append("\"");
+        if (level >= 0.0) sb.append(",\"level\":").append(String.format(Locale.US, "%.2f", level));
+        if (message != null) sb.append(",\"message\":\"").append(escapeJsSingle(message)).append("\"");
+        sb.append("}");
+        final String payload = sb.toString();
+        evalJsOnUi("(function(){ if(typeof window.onNativeVoiceEvent==='function'){ window.onNativeVoiceEvent(" + payload + "); } })()");
+    }
+
+    private static String escapeJsSingle(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", " ")
+            .replace("\r", " ");
+    }
+
+    private void playVoiceCueTone(int toneType, int durationMs) {
+        try {
+            ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55);
+            tg.startTone(toneType, durationMs);
+            mainHandler.postDelayed(() -> {
+                try { tg.release(); } catch (Exception ignored) { }
+            }, durationMs + 120L);
+        } catch (Exception ignored) { }
+    }
+
+    private void startVoiceSearchInternal(String langTag) {
+        pendingVoiceLang = (langTag != null && !langTag.isEmpty()) ? langTag : "es-419";
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            return;
+        }
+        launchSpeechRecognizerOnUi(pendingVoiceLang);
+    }
+
+    private void launchSpeechRecognizerOnUi(String langTag) {
+        stopVoiceSearchInternal(false);
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            emitVoiceEvent("error", null, -1.0, "Reconocimiento de voz no disponible en este dispositivo");
+            return;
+        }
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override
+                public void onReadyForSpeech(Bundle params) {
+                    voiceListening = true;
+                    playVoiceCueTone(ToneGenerator.TONE_PROP_BEEP, 90);
+                    emitVoiceEvent("ready", null, 0.2, null);
+                }
+
+                @Override
+                public void onBeginningOfSpeech() {
+                    emitVoiceEvent("rms", null, 0.45, null);
+                }
+
+                @Override
+                public void onRmsChanged(float rmsdB) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastVoiceRmsMs < 55L) return;
+                    lastVoiceRmsMs = now;
+                    double norm = Math.max(0.08, Math.min(1.0, (rmsdB + 2.0) / 12.0));
+                    emitVoiceEvent("rms", null, norm, null);
+                }
+
+                @Override
+                public void onBufferReceived(byte[] buffer) { }
+
+                @Override
+                public void onEndOfSpeech() {
+                    voiceListening = false;
+                }
+
+                @Override
+                public void onError(int error) {
+                    voiceListening = false;
+                    String msg;
+                    switch (error) {
+                        case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                            msg = "Permiso de micrófono requerido";
+                            break;
+                        case SpeechRecognizer.ERROR_NETWORK:
+                        case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                            msg = "Sin conexión para reconocimiento de voz";
+                            break;
+                        case SpeechRecognizer.ERROR_NO_MATCH:
+                        case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                            msg = "No escuché nada, intenta de nuevo";
+                            break;
+                        default:
+                            msg = "No se pudo reconocer la voz";
+                            break;
+                    }
+                    stopVoiceSearchInternal(false);
+                    emitVoiceEvent("error", null, -1.0, msg);
+                }
+
+                @Override
+                public void onResults(Bundle results) {
+                    voiceListening = false;
+                    ArrayList<String> list = results != null ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                    String best = (list != null && !list.isEmpty() && list.get(0) != null) ? list.get(0).trim() : "";
+                    stopVoiceSearchInternal(false);
+                    if (!best.isEmpty()) {
+                        emitVoiceEvent("result", best, -1.0, null);
+                    } else {
+                        emitVoiceEvent("error", null, -1.0, "No escuché nada, intenta de nuevo");
+                    }
+                }
+
+                @Override
+                public void onPartialResults(Bundle partialResults) {
+                    ArrayList<String> list = partialResults != null ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                    if (list != null && !list.isEmpty() && list.get(0) != null) {
+                        String partial = list.get(0).trim();
+                        if (!partial.isEmpty()) {
+                            emitVoiceEvent("partial", partial, -1.0, null);
+                        }
+                    }
+                }
+
+                @Override
+                public void onEvent(int eventType, Bundle params) { }
+            });
+
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            voiceListening = true;
+            speechRecognizer.startListening(intent);
+        } catch (Exception e) {
+            android.util.Log.w("SpotiEchoVoice", "startListening failed: " + e.getMessage());
+            stopVoiceSearchInternal(false);
+            emitVoiceEvent("error", null, -1.0, "Error al iniciar el micrófono");
+        }
+    }
+
+    private void stopVoiceSearchInternal(boolean notifyEnd) {
+        voiceListening = false;
+        if (speechRecognizer != null) {
+            try { speechRecognizer.cancel(); } catch (Exception ignored) { }
+            try { speechRecognizer.destroy(); } catch (Exception ignored) { }
+            speechRecognizer = null;
+        }
+        if (notifyEnd) {
+            emitVoiceEvent("end", null, -1.0, null);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO) {
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                mainHandler.post(() -> launchSpeechRecognizerOnUi(pendingVoiceLang));
+            } else {
+                emitVoiceEvent("error", null, -1.0, "Permiso de micrófono denegado");
+            }
+        }
     }
 
     private void startMediaNotificationService(
@@ -616,6 +817,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         activityInForeground = false;
+        stopVoiceSearchInternal(true);
         unregisterVolumeReceiver();
         super.onPause();
     }
@@ -630,6 +832,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        stopVoiceSearchInternal(false);
         dismissOAuthDialogInternal();
         unregisterVolumeReceiver();
         if (connectivityManager != null && networkCallback != null) {
