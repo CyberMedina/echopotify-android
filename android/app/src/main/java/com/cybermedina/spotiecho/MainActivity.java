@@ -849,6 +849,7 @@ public class MainActivity extends BridgeActivity {
                 if (copyResult == PixelCopy.SUCCESS && !isFinishing() && !isDestroyed()) {
                     if (activityInForeground) {
                         bmp.recycle();
+                        hideResumeSnapshotNow();
                         return;
                     }
                     ensureResumeSnapshotView();
@@ -896,7 +897,31 @@ public class MainActivity extends BridgeActivity {
             .start();
     }
 
+    private void hideResumeSnapshotNow() {
+        if (snapshotHideFallback != null) {
+            mainHandler.removeCallbacks(snapshotHideFallback);
+            snapshotHideFallback = null;
+        }
+        if (resumeSnapshotView != null) {
+            resumeSnapshotView.animate().cancel();
+            resumeSnapshotView.setVisibility(View.GONE);
+            resumeSnapshotView.setImageDrawable(null);
+        }
+        if (resumeSnapshotBitmap != null && !resumeSnapshotBitmap.isRecycled()) {
+            resumeSnapshotBitmap.recycle();
+        }
+        resumeSnapshotBitmap = null;
+    }
+
+    private final Runnable snapshotWatchdog = () -> {
+        // Nunca dejar una captura vieja encima de la app en primer plano
+        if (activityInForeground) hideResumeSnapshotNow();
+    };
+
     private void revealWebViewAfterSnapshot() {
+        mainHandler.removeCallbacks(snapshotWatchdog);
+        mainHandler.postDelayed(snapshotWatchdog, 900L);
+        mainHandler.postDelayed(snapshotWatchdog, 2500L);
         if (resumeSnapshotView == null || resumeSnapshotView.getVisibility() != View.VISIBLE) return;
         if (snapshotHideFallback != null) {
             mainHandler.removeCallbacks(snapshotHideFallback);
