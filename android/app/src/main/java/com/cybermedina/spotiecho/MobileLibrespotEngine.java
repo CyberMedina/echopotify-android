@@ -66,6 +66,9 @@ public class MobileLibrespotEngine {
     volatile boolean desiredRunning = false;
     volatile String pendingReplayCmd = "";
     volatile long pendingReplaySavedAtMs = 0L;
+    volatile String pendingResumeSeekTrackId = "";
+    volatile long pendingResumeSeekPosMs = 0L;
+    private volatile long lastNetworkSwitchAtMs = 0L;
     volatile long lastLoadCmdAtMs = 0L;
     volatile String lastLoadCmd = "";
     volatile long pausedByFocusLossAtMs = 0L;
@@ -209,10 +212,21 @@ public class MobileLibrespotEngine {
                     long handle = network.getNetworkHandle();
                     boolean networkChanged = (activeNetworkHandle != -1L && activeNetworkHandle != handle);
                     activeNetworkHandle = handle;
-                    if (!desiredRunning) return;
-                    if (!isRunning() || (!spircReady && !oauthInProgress)) {
+                    if (!desiredRunning || oauthInProgress) return;
+                    if (!isRunning() || !spircReady) {
                         Log.i(TAG, "Native NetworkCallback onAvailable (changed=" + networkChanged + ") -> reconnecting librespot");
                         recordDiag("INFO", "Network available in service -> reconnecting");
+                        onNetworkRestored();
+                    } else if (networkChanged) {
+                        long now = SystemClock.elapsedRealtime();
+                        if ((now - lastNetworkSwitchAtMs) < 3_500L) return;
+                        lastNetworkSwitchAtMs = now;
+                        Log.i(TAG, "Native NetworkCallback interface switch (Wi-Fi/LTE) -> proactive clean reconnect");
+                        recordDiag("INFO", "Network interface changed -> proactive reconnect");
+                        if (isTrackPlaying || isTrackLoading) {
+                            savePendingResumeIfPlaying("network_switch");
+                        }
+                        spircReady = false;
                         onNetworkRestored();
                     }
                 }
@@ -521,6 +535,59 @@ public class MobileLibrespotEngine {
         return Math.max(0L, basePositionMs + Math.max(0L, writtenMs - pipelineLatencyMs));
     }
 
+    private String buildResumeCommand(String tid, long rawResumePos) {
+        String cleanId = tid.startsWith("spotify:track:") ? tid.substring("spotify:track:".length()) : tid;
+        String trackUri = "spotify:track:" + cleanId;
+        boolean nearEnd = (currentDurationMs > 6_000L && rawResumePos >= currentDurationMs - 4_000L);
+        long safePos = nearEnd ? Math.max(0L, currentDurationMs - 6_000L) : Math.max(0L, rawResumePos);
+
+        pendingResumeSeekTrackId = "";
+        pendingResumeSeekPosMs = 0L;
+
+        if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_CONTEXT|")) {
+            String[] p = lastLoadCmd.split("\\|", -1);
+            if (p.length >= 2 && !p[1].isEmpty()) {
+                String shuf = p.length >= 5 ? p[4] : "";
+                return "LOAD_CONTEXT|" + p[1] + "|" + trackUri + "|" + safePos + "|" + shuf;
+            }
+        } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_TRACKS|")) {
+            String[] p = lastLoadCmd.split("\\|", -1);
+            if (p.length >= 2 && !p[1].isEmpty()) {
+                String[] uris = p[1].split(",");
+                int foundIdx = -1;
+                for (int i = 0; i < uris.length; i++) {
+                    String u = uris[i].trim();
+                    if (u.equals(trackUri) || u.endsWith(":" + cleanId)) {
+                        foundIdx = i;
+                        break;
+                    }
+                }
+                if (foundIdx >= 0) {
+                    int startIdx = (nearEnd && foundIdx + 1 < uris.length) ? (foundIdx + 1) : foundIdx;
+                    long startPos = (startIdx > foundIdx) ? 0L : safePos;
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = startIdx; i < uris.length; i++) {
+                        String u = uris[i].trim();
+                        if (u.isEmpty()) continue;
+                        if (sb.length() > 0) sb.append(',');
+                        sb.append(u);
+                    }
+                    if (sb.length() > 0) {
+                        return "LOAD_TRACKS|" + sb.toString() + "|" + startPos;
+                    }
+                }
+            }
+        } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_RADIO|")) {
+            // Preserve official Spotify Radio queue instead of falling back to a single track!
+            if (safePos > 2_000L) {
+                pendingResumeSeekTrackId = cleanId;
+                pendingResumeSeekPosMs = safePos;
+            }
+            return "LOAD_RADIO|" + trackUri;
+        }
+        return "LOAD_TRACKS|" + trackUri + "|" + safePos;
+    }
+
     void savePendingResumeIfPlaying(String reason) {
         long now = SystemClock.elapsedRealtime();
         if (explicitlyPaused) return;
@@ -537,27 +604,12 @@ public class MobileLibrespotEngine {
         String tid = currentTrackId == null ? "" : currentTrackId.trim();
         if (tid.isEmpty()) return;
         long resumePos = computeCurrentPositionMs();
-        if (currentDurationMs > 4_000L && resumePos >= currentDurationMs - 3_000L) {
-            return;
-        }
-        String trackUri = tid.startsWith("spotify:track:") ? tid : ("spotify:track:" + tid);
-        String cmd = "LOAD_TRACKS|" + trackUri + "|" + resumePos;
-        if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_CONTEXT|")) {
-            String[] p = lastLoadCmd.split("\\|", -1);
-            if (p.length >= 2 && !p[1].isEmpty()) {
-                String shuf = p.length >= 5 ? p[4] : "";
-                cmd = "LOAD_CONTEXT|" + p[1] + "|" + trackUri + "|" + resumePos + "|" + shuf;
-            }
-        } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_TRACKS|")) {
-            String[] p = lastLoadCmd.split("\\|", -1);
-            if (p.length >= 2 && p[1].startsWith(trackUri)) {
-                cmd = "LOAD_TRACKS|" + p[1] + "|" + resumePos;
-            }
-        }
+        String cmd = buildResumeCommand(tid, resumePos);
         pendingReplayCmd = cmd;
         pendingReplaySavedAtMs = now;
-        recordDiag("INFO", "Saved auto-resume (" + reason + ") at " + (resumePos / 1000L) + "s");
-        Log.i(TAG, "Saved auto-resume after " + reason + " at " + resumePos + "ms");
+        String modeTag = cmd.startsWith("LOAD_RADIO|") ? "radio" : (cmd.startsWith("LOAD_CONTEXT|") ? "context" : "tracks");
+        recordDiag("INFO", "Saved auto-resume (" + reason + ", " + modeTag + ") at " + (resumePos / 1000L) + "s");
+        Log.i(TAG, "Saved auto-resume after " + reason + " (" + modeTag + ") at " + resumePos + "ms");
     }
 
     void replayPendingResumeIfValid() {
@@ -569,6 +621,8 @@ public class MobileLibrespotEngine {
         if (explicitlyPaused) return;
         long ageMs = SystemClock.elapsedRealtime() - savedAt;
         if (ageMs > AUTO_RESUME_WINDOW_MS) {
+            pendingResumeSeekTrackId = "";
+            pendingResumeSeekPosMs = 0L;
             Log.i(TAG, "Discarding stale auto-resume command (" + (ageMs / 1000L) + "s old)");
             return;
         }
@@ -578,7 +632,7 @@ public class MobileLibrespotEngine {
             if (!explicitlyPaused && isSpircReady()) {
                 sendCommand(toReplay);
             }
-        }, 250L);
+        }, 450L);
     }
 
     void scheduleFastReconnectIfOnline() {
@@ -605,6 +659,8 @@ public class MobileLibrespotEngine {
             isTrackLoading = false;
             pendingReplayCmd = "";
             pendingReplaySavedAtMs = 0L;
+            pendingResumeSeekTrackId = "";
+            pendingResumeSeekPosMs = 0L;
             pauseAndFlushAudio();
             if (isSpircReady()) {
                 sendCommand("PAUSE");
@@ -618,26 +674,11 @@ public class MobileLibrespotEngine {
             String tid = currentTrackId == null ? "" : currentTrackId.trim();
             if (isSpircReady()) {
                 if (!sendCommand("PLAY") && !tid.isEmpty()) {
-                    String trackUri = tid.startsWith("spotify:track:") ? tid : ("spotify:track:" + tid);
-                    sendCommand("LOAD_TRACKS|" + trackUri + "|" + pos);
+                    sendCommand(buildResumeCommand(tid, pos));
                 }
             } else {
                 if (!tid.isEmpty()) {
-                    String trackUri = tid.startsWith("spotify:track:") ? tid : ("spotify:track:" + tid);
-                    String cmd = "LOAD_TRACKS|" + trackUri + "|" + pos;
-                    if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_CONTEXT|")) {
-                        String[] p = lastLoadCmd.split("\\|", -1);
-                        if (p.length >= 2 && !p[1].isEmpty()) {
-                            String shuf = p.length >= 5 ? p[4] : "";
-                            cmd = "LOAD_CONTEXT|" + p[1] + "|" + trackUri + "|" + pos + "|" + shuf;
-                        }
-                    } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_TRACKS|")) {
-                        String[] p = lastLoadCmd.split("\\|", -1);
-                        if (p.length >= 2 && p[1].startsWith(trackUri)) {
-                            cmd = "LOAD_TRACKS|" + p[1] + "|" + pos;
-                        }
-                    }
-                    pendingReplayCmd = cmd;
+                    pendingReplayCmd = buildResumeCommand(tid, pos);
                     pendingReplaySavedAtMs = SystemClock.elapsedRealtime();
                 }
                 desiredRunning = true;
@@ -1444,6 +1485,22 @@ public class MobileLibrespotEngine {
                             engine.emitPlayerEvent(evt, engine.currentTrackId, pos, engine.currentDurationMs,
                                 engine.currentTrackName, engine.currentTrackArtist, engine.currentTrackAlbum,
                                 engine.currentTrackCover, shuffle, repeat, repeatTrack);
+                            String seekTid = engine.pendingResumeSeekTrackId;
+                            long seekPos = engine.pendingResumeSeekPosMs;
+                            if (seekTid != null && !seekTid.isEmpty() && seekPos > 2_000L
+                                && (seekTid.equals(engine.currentTrackId) || engine.currentTrackId.endsWith(":" + seekTid))) {
+                                engine.pendingResumeSeekTrackId = "";
+                                engine.pendingResumeSeekPosMs = 0L;
+                                if (Math.abs(pos - seekPos) > 2_500L) {
+                                    final long targetSeek = seekPos;
+                                    engine.recordDiag("INFO", "Restoring radio position after reconnect -> " + (targetSeek / 1000L) + "s");
+                                    engine.mainHandler.postDelayed(() -> {
+                                        if (!engine.explicitlyPaused && engine.isSpircReady()) {
+                                            engine.sendCommand("SEEK|" + targetSeek);
+                                        }
+                                    }, 180L);
+                                }
+                            }
                         } else if ("paused".equals(evt)) {
                             long pos = parseLongSafe(posStr, engine.basePositionMs);
                             engine.explicitlyPaused = true;
