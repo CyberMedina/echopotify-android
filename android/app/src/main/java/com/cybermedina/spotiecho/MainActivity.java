@@ -928,7 +928,7 @@ public class MainActivity extends BridgeActivity {
             snapshotHideFallback = null;
         }
         snapshotHideFallback = this::hideResumeSnapshotAnimated;
-        mainHandler.postDelayed(snapshotHideFallback, 340L);
+        mainHandler.postDelayed(snapshotHideFallback, 420L);
 
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
         if (webView != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -938,7 +938,8 @@ public class MainActivity extends BridgeActivity {
                     @Override
                     public void onComplete(long requestId) {
                         if (requestId == reqId) {
-                            mainHandler.post(() -> hideResumeSnapshotAnimated());
+                            // Wait 2 real compositor frames so WebView GPU tiles are uploaded before fading snapshot
+                            webView.postOnAnimation(() -> webView.postOnAnimation(() -> hideResumeSnapshotAnimated()));
                         }
                     }
                 });
@@ -1556,6 +1557,12 @@ public class MainActivity extends BridgeActivity {
         }
         controller.setAppearanceLightStatusBars(currentLightIcons);
         controller.setAppearanceLightNavigationBars(currentLightIcons);
+        int bgColor = currentLightIcons ? Color.parseColor("#F4F5F7") : Color.parseColor("#0C0F14");
+        window.setBackgroundDrawable(new ColorDrawable(bgColor));
+        WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+        if (wv != null) {
+            wv.setBackgroundColor(bgColor);
+        }
     }
 
     private String buildSystemStatusJson() {
@@ -1797,6 +1804,11 @@ public class MainActivity extends BridgeActivity {
 
         webView.setBackgroundColor(Color.parseColor("#0c0f14"));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Keep WebView renderer alive while in background (waivedWhenNotVisible=false) so returning
+            // to the app shows the exact live screen immediately instead of re-spawning a blank renderer.
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        }
         webView.addJavascriptInterface(new NativeSystemBarsBridge(), "SpotiEchoNative");
 
         WebSettings settings = webView.getSettings();
@@ -1806,6 +1818,9 @@ public class MainActivity extends BridgeActivity {
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            settings.setOffscreenPreRaster(true);
+        }
 
         String ua = settings.getUserAgentString();
         if (ua != null && ua.contains("; wv")) {
@@ -1839,6 +1854,20 @@ public class MainActivity extends BridgeActivity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 mainHandler.postDelayed(() -> webContentReady = true, 80);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                android.util.Log.w("SpotiEchoWebView", "WebView render process gone (didCrash="
+                    + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail != null && detail.didCrash())
+                    + ") -> recreating Activity cleanly with Splash");
+                runOnUiThread(() -> {
+                    hideResumeSnapshotNow();
+                    if (!isFinishing() && !isDestroyed()) {
+                        recreate();
+                    }
+                });
+                return true;
             }
         });
 
