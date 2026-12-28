@@ -113,6 +113,7 @@ public class MobileLibrespotEngine {
     volatile long ttfaLoadingAtMs = 0L;
     volatile long ttfaTrackChangedAtMs = 0L;
     volatile long ttfaPlayingAtMs = 0L;
+    volatile boolean ttfaPreloadHit = false;
     volatile boolean ttfaDone = true;
 
     public interface EngineListener {
@@ -501,6 +502,7 @@ public class MobileLibrespotEngine {
         ttfaLoadingAtMs = 0L;
         ttfaTrackChangedAtMs = 0L;
         ttfaPlayingAtMs = 0L;
+        ttfaPreloadHit = false;
         ttfaDone = false;
     }
 
@@ -509,8 +511,8 @@ public class MobileLibrespotEngine {
         ttfaDone = true;
         long total = Math.max(0L, pcmNowMs - ttfaCmdSentAtMs);
         long ipcToLoad = (ttfaLoadingAtMs >= ttfaCmdSentAtMs) ? (ttfaLoadingAtMs - ttfaCmdSentAtMs) : -1L;
-        long loadToPlay = (ttfaPlayingAtMs > 0L && ttfaLoadingAtMs > 0L && ttfaPlayingAtMs >= ttfaLoadingAtMs)
-            ? (ttfaPlayingAtMs - ttfaLoadingAtMs) : -1L;
+        long loadToPcm = (ttfaLoadingAtMs > 0L && pcmNowMs >= ttfaLoadingAtMs)
+            ? (pcmNowMs - ttfaLoadingAtMs) : -1L;
         long playToPcm = (ttfaPlayingAtMs > 0L && pcmNowMs >= ttfaPlayingAtMs)
             ? (pcmNowMs - ttfaPlayingAtMs) : -1L;
         String net = getNetTransportLabel();
@@ -518,9 +520,10 @@ public class MobileLibrespotEngine {
         if (trkName.length() > 26) trkName = trkName.substring(0, 26);
         String summary = "native=" + total + "ms"
             + " ipc->load=" + (ipcToLoad >= 0 ? ipcToLoad + "ms" : "n/a")
-            + " load->play=" + (loadToPlay >= 0 ? loadToPlay + "ms" : "n/a")
-            + " play->pcm=" + (playToPcm >= 0 ? playToPcm + "ms" : "n/a")
+            + " load->pcm=" + (loadToPcm >= 0 ? loadToPcm + "ms" : "n/a")
+            + (playToPcm >= 0 ? (" play->pcm=" + playToPcm + "ms") : "")
             + " | cmd=" + ttfaCmdType
+            + " preload=" + (ttfaPreloadHit ? "HIT" : "MISS")
             + " kbps=" + activeBitrateKbps
             + " net=" + net
             + (trkName.isEmpty() ? "" : (" trk=" + trkName));
@@ -644,12 +647,8 @@ public class MobileLibrespotEngine {
                 }
             }
         } else if (lastLoadCmd != null && lastLoadCmd.startsWith("LOAD_RADIO|")) {
-            // Preserve official Spotify Radio queue instead of falling back to a single track!
-            if (safePos > 2_000L) {
-                pendingResumeSeekTrackId = cleanId;
-                pendingResumeSeekPosMs = safePos;
-            }
-            return "LOAD_RADIO|" + trackUri;
+            // Preserve official Spotify Radio queue with exact seek position in a single atomic load!
+            return "LOAD_RADIO|" + trackUri + "|" + safePos;
         }
         return "LOAD_TRACKS|" + trackUri + "|" + safePos;
     }
@@ -1402,6 +1401,9 @@ public class MobileLibrespotEngine {
 
         @Override
         public void run() {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+            } catch (Exception ignored) { }
             byte[] buf = new byte[8192];
             int carry = 0;
             try {
@@ -1675,6 +1677,18 @@ public class MobileLibrespotEngine {
                         engine.credentialsVerified = true;
                         engine.spircReady = true;
                         engine.replayPendingResumeIfValid();
+                    } else if (line.contains("Preload hit <")) {
+                        if (!engine.ttfaDone) {
+                            engine.ttfaPreloadHit = true;
+                            if (engine.ttfaLoadingAtMs == 0L) {
+                                engine.ttfaLoadingAtMs = SystemClock.elapsedRealtime();
+                            }
+                        }
+                        engine.recordDiag("INFO", line);
+                        engine.consecutiveRestarts = 0;
+                        engine.credentialsVerified = true;
+                        engine.spircReady = true;
+                        engine.lastStatus = "playing";
                     } else if (line.contains("Loading <")) {
                         if (!engine.ttfaDone && engine.ttfaLoadingAtMs == 0L) {
                             engine.ttfaLoadingAtMs = SystemClock.elapsedRealtime();
