@@ -107,6 +107,14 @@ public class MobileLibrespotEngine {
     volatile boolean explicitlyPaused = false;
     volatile long seekMuteUntilRealtimeMs = 0L;
 
+    // TTFA (Time-To-First-Audio) profiler fields (monotonic elapsedRealtime ms)
+    volatile String ttfaCmdType = "";
+    volatile long ttfaCmdSentAtMs = 0L;
+    volatile long ttfaLoadingAtMs = 0L;
+    volatile long ttfaTrackChangedAtMs = 0L;
+    volatile long ttfaPlayingAtMs = 0L;
+    volatile boolean ttfaDone = true;
+
     public interface EngineListener {
         void onStatusChanged(String statusJson);
         void onPlayerEvent(String eventJson);
@@ -469,6 +477,58 @@ public class MobileLibrespotEngine {
         return isRunning() && spircReady && !oauthInProgress;
     }
 
+    private String getNetTransportLabel() {
+        try {
+            if (engineConnectivityManager == null) return "unknown";
+            Network active = engineConnectivityManager.getActiveNetwork();
+            if (active == null) return "none";
+            NetworkCapabilities caps = engineConnectivityManager.getNetworkCapabilities(active);
+            if (caps == null) return "unknown";
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cell";
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "eth";
+            return "other";
+        } catch (Exception ignored) {
+            return "unknown";
+        }
+    }
+
+    private void markTtfaStart(String cleanCmd) {
+        int pipe = cleanCmd.indexOf('|');
+        String type = (pipe > 0 ? cleanCmd.substring(0, pipe) : cleanCmd).trim();
+        ttfaCmdType = type;
+        ttfaCmdSentAtMs = SystemClock.elapsedRealtime();
+        ttfaLoadingAtMs = 0L;
+        ttfaTrackChangedAtMs = 0L;
+        ttfaPlayingAtMs = 0L;
+        ttfaDone = false;
+    }
+
+    void completeTtfaIfPending(long pcmNowMs) {
+        if (ttfaDone || ttfaCmdSentAtMs <= 0L) return;
+        ttfaDone = true;
+        long total = Math.max(0L, pcmNowMs - ttfaCmdSentAtMs);
+        long ipcToLoad = (ttfaLoadingAtMs >= ttfaCmdSentAtMs) ? (ttfaLoadingAtMs - ttfaCmdSentAtMs) : -1L;
+        long loadToPlay = (ttfaPlayingAtMs > 0L && ttfaLoadingAtMs > 0L && ttfaPlayingAtMs >= ttfaLoadingAtMs)
+            ? (ttfaPlayingAtMs - ttfaLoadingAtMs) : -1L;
+        long playToPcm = (ttfaPlayingAtMs > 0L && pcmNowMs >= ttfaPlayingAtMs)
+            ? (pcmNowMs - ttfaPlayingAtMs) : -1L;
+        String net = getNetTransportLabel();
+        String trkName = currentTrackName != null ? currentTrackName : "";
+        if (trkName.length() > 26) trkName = trkName.substring(0, 26);
+        String summary = "native=" + total + "ms"
+            + " ipc->load=" + (ipcToLoad >= 0 ? ipcToLoad + "ms" : "n/a")
+            + " load->play=" + (loadToPlay >= 0 ? loadToPlay + "ms" : "n/a")
+            + " play->pcm=" + (playToPcm >= 0 ? playToPcm + "ms" : "n/a")
+            + " | cmd=" + ttfaCmdType
+            + " kbps=" + activeBitrateKbps
+            + " net=" + net
+            + (trkName.isEmpty() ? "" : (" trk=" + trkName));
+        recordDiag("TTFA", summary);
+        Log.i(TAG, "[TTFA] " + summary);
+        emitPlayerEvent("ttfa", currentTrackId, total, Math.max(0L, ipcToLoad), summary, ttfaCmdType, net, "", "", "", "");
+    }
+
     public boolean sendCommand(String cmdLine) {
         if (cmdLine == null || cmdLine.trim().isEmpty()) {
             return false;
@@ -501,11 +561,17 @@ public class MobileLibrespotEngine {
             lastLoadCmd = clean;
             lastLoadCmdAtMs = SystemClock.elapsedRealtime();
             pendingReplayCmd = "";
+            markTtfaStart(clean);
         } else if ("PLAY".equals(clean)) {
             explicitlyPaused = false;
+            markTtfaStart(clean);
+        } else if ("NEXT".equals(clean) || "PREV".equals(clean)) {
+            explicitlyPaused = false;
+            markTtfaStart(clean);
         } else if ("PAUSE".equals(clean)) {
             explicitlyPaused = true;
             pendingReplayCmd = "";
+            ttfaDone = true;
         }
         synchronized (stdinLock) {
             if (stdinWriter == null) return false;
@@ -1367,9 +1433,13 @@ public class MobileLibrespotEngine {
                             off += w;
                             if (engine.explicitlyPaused) break;
                             engine.pcmBytesSinceBase += w;
-                            engine.lastPcmWriteRealtimeMs = SystemClock.elapsedRealtime();
+                            long pcmNow = SystemClock.elapsedRealtime();
+                            engine.lastPcmWriteRealtimeMs = pcmNow;
                             engine.isTrackLoading = false;
                             engine.isTrackPlaying = true;
+                            if (!engine.ttfaDone && (engine.ttfaTrackChangedAtMs > 0L || engine.ttfaPlayingAtMs > 0L || "PLAY".equals(engine.ttfaCmdType))) {
+                                engine.completeTtfaIfPending(pcmNow);
+                            }
                         }
                     }
 
@@ -1445,6 +1515,9 @@ public class MobileLibrespotEngine {
                             }
                             engine.emitPlayerEvent(evt, trk, 0L, 0L, "", "", "", "", "", "", "");
                         } else if ("track_changed".equals(evt)) {
+                            if (!engine.ttfaDone && engine.ttfaTrackChangedAtMs == 0L) {
+                                engine.ttfaTrackChangedAtMs = SystemClock.elapsedRealtime();
+                            }
                             if (!trk.isEmpty()) engine.currentTrackId = trk;
                             if (!name.isEmpty()) engine.currentTrackName = name;
                             if (!artist.isEmpty()) engine.currentTrackArtist = artist;
@@ -1464,6 +1537,9 @@ public class MobileLibrespotEngine {
                                 engine.currentTrackName, engine.currentTrackArtist, engine.currentTrackAlbum,
                                 engine.currentTrackCover, shuffle, repeat, repeatTrack);
                         } else if ("playing".equals(evt)) {
+                            if (!engine.ttfaDone && engine.ttfaPlayingAtMs == 0L) {
+                                engine.ttfaPlayingAtMs = SystemClock.elapsedRealtime();
+                            }
                             boolean trackChanged = false;
                             if (!trk.isEmpty() && !trk.equals(engine.currentTrackId)) {
                                 engine.currentTrackId = trk;
@@ -1600,6 +1676,9 @@ public class MobileLibrespotEngine {
                         engine.spircReady = true;
                         engine.replayPendingResumeIfValid();
                     } else if (line.contains("Loading <")) {
+                        if (!engine.ttfaDone && engine.ttfaLoadingAtMs == 0L) {
+                            engine.ttfaLoadingAtMs = SystemClock.elapsedRealtime();
+                        }
                         engine.recordDiag("INFO", line);
                         engine.consecutiveRestarts = 0;
                         engine.credentialsVerified = true;
