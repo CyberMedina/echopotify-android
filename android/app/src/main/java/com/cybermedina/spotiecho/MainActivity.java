@@ -89,6 +89,8 @@ public class MainActivity extends BridgeActivity {
     private MobileLibrespotEngine audioEngine;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile String cachedCellularNetType = "";
+    private Object telephonyDisplayCallback = null;
     private Vibrator vibrator;
     private boolean hapticHasLowTick = false;
     private boolean hapticHasTick = false;
@@ -1007,6 +1009,15 @@ public class MainActivity extends BridgeActivity {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
             } catch (Exception ignored) { }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && telephonyDisplayCallback != null) {
+            try {
+                android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                if (tm != null && telephonyDisplayCallback instanceof android.telephony.TelephonyCallback) {
+                    tm.unregisterTelephonyCallback((android.telephony.TelephonyCallback) telephonyDisplayCallback);
+                }
+            } catch (Throwable ignored) { }
+            telephonyDisplayCallback = null;
+        }
         if (otaManager != null) {
             otaManager.shutdown();
         }
@@ -1428,6 +1439,78 @@ public class MainActivity extends BridgeActivity {
                 connectivityManager.registerDefaultNetworkCallback(networkCallback);
             }
         } catch (Exception ignored) { }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            registerTelephonyDisplayCallbackApi31();
+        }
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
+    private void registerTelephonyDisplayCallbackApi31() {
+        try {
+            android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+            if (tm == null) return;
+            class DisplayInfoCb extends android.telephony.TelephonyCallback
+                    implements android.telephony.TelephonyCallback.DisplayInfoListener {
+                @Override
+                public void onDisplayInfoChanged(@NonNull android.telephony.TelephonyDisplayInfo info) {
+                    String mapped = mapTelephonyDisplayInfo(info);
+                    if (!mapped.isEmpty() && !mapped.equals(cachedCellularNetType)) {
+                        cachedCellularNetType = mapped;
+                        refreshNetworkState(true);
+                    }
+                }
+            }
+            DisplayInfoCb cb = new DisplayInfoCb();
+            tm.registerTelephonyCallback(getMainExecutor(), cb);
+            telephonyDisplayCallback = cb;
+        } catch (Throwable ignored) { }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private static String mapTelephonyDisplayInfo(android.telephony.TelephonyDisplayInfo info) {
+        if (info == null) return "";
+        int ovr = info.getOverrideNetworkType();
+        if (ovr == android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA
+                || ovr == android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED) {
+            return "5G";
+        }
+        if (ovr == android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_CA
+                || ovr == android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_ADVANCED_PRO) {
+            return "LTE";
+        }
+        return mapDataNetworkType(info.getNetworkType());
+    }
+
+    private static String mapDataNetworkType(int netType) {
+        switch (netType) {
+            case android.telephony.TelephonyManager.NETWORK_TYPE_NR:
+                return "5G";
+            case android.telephony.TelephonyManager.NETWORK_TYPE_LTE:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_IWLAN:
+                return "LTE";
+            case android.telephony.TelephonyManager.NETWORK_TYPE_UMTS:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_EVDO_0:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_EVDO_A:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_HSDPA:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_HSUPA:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_HSPA:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_EVDO_B:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_EHRPD:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_HSPAP:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_TD_SCDMA:
+                return "3G";
+            case android.telephony.TelephonyManager.NETWORK_TYPE_GPRS:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_EDGE:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_CDMA:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_1xRTT:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_IDEN:
+            case android.telephony.TelephonyManager.NETWORK_TYPE_GSM:
+                return "E";
+            default:
+                return "";
+        }
     }
 
     private void refreshNetworkState(boolean notifyJs) {
@@ -1624,8 +1707,23 @@ public class MainActivity extends BridgeActivity {
                         }
                     }
                 } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                    int downKbps = caps.getLinkDownstreamBandwidthKbps();
-                    netType = downKbps >= 50000 ? "5G" : "LTE";
+                    String resolved = cachedCellularNetType;
+                    if (resolved == null || resolved.isEmpty()) {
+                        try {
+                            android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                            if (tm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                @SuppressWarnings("MissingPermission")
+                                int dataType = tm.getDataNetworkType();
+                                resolved = mapDataNetworkType(dataType);
+                            }
+                        } catch (Throwable ignored) { }
+                    }
+                    if (resolved != null && !resolved.isEmpty()) {
+                        netType = resolved;
+                    } else {
+                        int downKbps = caps.getLinkDownstreamBandwidthKbps();
+                        netType = downKbps >= 50000 ? "5G" : "LTE";
+                    }
                 } else {
                     netType = "none";
                 }
