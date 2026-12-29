@@ -425,9 +425,15 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void startAudioEngine(String accessToken, int bitrateKbps) {
+            PlaybackNotificationService.setSpotifyAccessToken(accessToken);
             if (audioEngine != null && audioEngine.isBinaryAvailable()) {
                 audioEngine.start(accessToken, bitrateKbps);
             }
+        }
+
+        @JavascriptInterface
+        public void updateSpotifyToken(String accessToken) {
+            PlaybackNotificationService.setSpotifyAccessToken(accessToken);
         }
 
         @JavascriptInterface
@@ -973,6 +979,7 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         activityInForeground = true;
+        PlaybackNotificationService.onAppBackgroundChanged(false);
         activeInstance = new WeakReference<>(this);
         applySystemBarsState();
         revealWebViewAfterSnapshot();
@@ -987,6 +994,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         activityInForeground = false;
+        PlaybackNotificationService.onAppBackgroundChanged(true);
         if (!awaitingMicPermission) {
             stopVoiceSearchInternal(true);
             captureLastFrameSnapshot();

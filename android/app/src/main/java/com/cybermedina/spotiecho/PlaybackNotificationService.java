@@ -17,6 +17,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
@@ -24,8 +25,16 @@ import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.media.VolumeProviderCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class PlaybackNotificationService extends Service {
 
@@ -50,12 +59,17 @@ public class PlaybackNotificationService extends Service {
     private static volatile PlaybackNotificationService activeService = null;
     private static volatile boolean desiredRemoteVolume = false;
     private static volatile int desiredRemoteVolumePct = 50;
+    private static volatile String spotifyAccessToken = "";
+    private static volatile boolean appInBackground = false;
 
     private MediaSessionCompat mediaSession;
     private VolumeProviderCompat remoteVolumeProvider = null;
     private boolean remoteVolumeMode = false;
     private int remoteVolumePct = 50;
     private final ExecutorService artExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService remotePollExecutor = Executors.newSingleThreadExecutor();
+    private volatile boolean remotePollInFlight = false;
+    private volatile long lastPositionUpdateRealtimeMs = 0L;
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -71,6 +85,179 @@ public class PlaybackNotificationService extends Service {
     private long curDurationMs = 0L;
     private long curPositionMs = 0L;
 
+    public static void setSpotifyAccessToken(String token) {
+        if (token != null && !token.trim().isEmpty()) {
+            spotifyAccessToken = token.trim();
+            final PlaybackNotificationService svc = activeService;
+            if (svc != null) {
+                svc.mainHandler.post(svc::scheduleRemoteConnectPoll);
+            }
+        }
+    }
+
+    public static void onAppBackgroundChanged(boolean inBackground) {
+        appInBackground = inBackground;
+        final PlaybackNotificationService svc = activeService;
+        if (svc != null) {
+            svc.mainHandler.post(() -> {
+                if (inBackground) {
+                    svc.scheduleRemoteConnectPoll();
+                } else {
+                    svc.mainHandler.removeCallbacks(svc.remoteConnectPollRunnable);
+                }
+            });
+        }
+    }
+
+    private final Runnable remoteConnectPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!appInBackground || !remoteVolumeMode || !curPlaying) return;
+            final String token = spotifyAccessToken;
+            if (token == null || token.isEmpty()) return;
+            if (remotePollInFlight) {
+                scheduleRemoteConnectPoll();
+                return;
+            }
+            remotePollInFlight = true;
+            remotePollExecutor.execute(() -> {
+                try {
+                    fetchAndApplyRemotePlaybackState(token);
+                } catch (Exception ignored) {
+                } finally {
+                    remotePollInFlight = false;
+                    mainHandler.post(PlaybackNotificationService.this::scheduleRemoteConnectPoll);
+                }
+            });
+        }
+    };
+
+    private void scheduleRemoteConnectPoll() {
+        mainHandler.removeCallbacks(remoteConnectPollRunnable);
+        if (!appInBackground || !remoteVolumeMode || !curPlaying) return;
+        if (spotifyAccessToken == null || spotifyAccessToken.isEmpty()) return;
+        long elapsedMs = lastPositionUpdateRealtimeMs > 0L
+            ? Math.max(0L, SystemClock.elapsedRealtime() - lastPositionUpdateRealtimeMs)
+            : 0L;
+        long estPosMs = curPositionMs + elapsedMs;
+        long remainingMs = curDurationMs > 0L ? Math.max(0L, curDurationMs - estPosMs) : 15_000L;
+        long delayMs = Math.min(15_000L, Math.max(2_500L, remainingMs + 1_200L));
+        mainHandler.postDelayed(remoteConnectPollRunnable, delayMs);
+    }
+
+    private void fetchAndApplyRemotePlaybackState(String token) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL("https://api.spotify.com/v1/me/player").openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(6000);
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        int code = conn.getResponseCode();
+        if (code != 200) {
+            conn.disconnect();
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        try (InputStream is = conn.getInputStream();
+             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        } finally {
+            conn.disconnect();
+        }
+        JSONObject root = new JSONObject(sb.toString());
+        JSONObject item = root.optJSONObject("item");
+        if (item == null) return;
+        final String title = item.optString("name", "").trim();
+        if (title.isEmpty()) return;
+
+        StringBuilder artistBuilder = new StringBuilder();
+        JSONArray artists = item.optJSONArray("artists");
+        if (artists != null) {
+            for (int i = 0; i < artists.length(); i++) {
+                JSONObject a = artists.optJSONObject(i);
+                if (a != null) {
+                    String n = a.optString("name", "").trim();
+                    if (!n.isEmpty()) {
+                        if (artistBuilder.length() > 0) artistBuilder.append(", ");
+                        artistBuilder.append(n);
+                    }
+                }
+            }
+        }
+        final String artist = artistBuilder.length() > 0 ? artistBuilder.toString() : "SpotiEcho";
+        JSONObject albumObj = item.optJSONObject("album");
+        final String album = albumObj != null ? albumObj.optString("name", "") : "";
+        String cover = "";
+        if (albumObj != null) {
+            JSONArray imgs = albumObj.optJSONArray("images");
+            if (imgs != null && imgs.length() > 0) {
+                int idx = imgs.length() > 1 ? 1 : 0;
+                JSONObject imgObj = imgs.optJSONObject(idx);
+                if (imgObj != null) cover = imgObj.optString("url", "");
+            }
+        }
+        final String nextCover = cover;
+        final boolean isPlaying = root.optBoolean("is_playing", false);
+        final long durationMs = Math.max(0L, item.optLong("duration_ms", 0L));
+        final long progressMs = Math.max(0L, root.optLong("progress_ms", 0L));
+        JSONObject devObj = root.optJSONObject("device");
+        final int volPct = (devObj != null && devObj.has("volume_percent") && !devObj.isNull("volume_percent"))
+            ? Math.max(0, Math.min(100, devObj.optInt("volume_percent", remoteVolumePct)))
+            : -1;
+
+        mainHandler.post(() -> {
+            curTitle = title;
+            curArtist = artist;
+            curAlbum = album;
+            curPlaying = isPlaying;
+            curDurationMs = durationMs;
+            curPositionMs = progressMs;
+            lastPositionUpdateRealtimeMs = SystemClock.elapsedRealtime();
+            syncRuntimeLocksAndAudioFocus(curPlaying);
+
+            if (volPct >= 0 && remoteVolumeMode && remoteVolumeProvider != null && remoteVolumePct != volPct) {
+                remoteVolumePct = volPct;
+                desiredRemoteVolumePct = volPct;
+                try { remoteVolumeProvider.setCurrentVolume(volPct); } catch (Exception ignored) { }
+            }
+
+            boolean coverChanged = !nextCover.equals(curCoverUrl);
+            if (coverChanged) {
+                curCoverUrl = nextCover;
+                if (nextCover.isEmpty() || nextCover.startsWith("data:")) {
+                    curBitmap = null;
+                } else {
+                    loadCoverAsync(nextCover);
+                }
+            }
+            publishNotification();
+        });
+    }
+
+    private void sendNativeSpotifyCommand(final String method, final String pathAndQuery, final boolean refreshAfter) {
+        final String token = spotifyAccessToken;
+        if (token == null || token.isEmpty()) return;
+        remotePollExecutor.execute(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL("https://api.spotify.com/v1" + pathAndQuery).openConnection();
+                conn.setRequestMethod(method);
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                if ("PUT".equals(method) || "POST".equals(method)) {
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(0);
+                }
+                conn.getResponseCode();
+                conn.disconnect();
+                if (refreshAfter) {
+                    try { Thread.sleep(650L); } catch (InterruptedException ignored) { }
+                    fetchAndApplyRemotePlaybackState(token);
+                }
+            } catch (Exception ignored) { }
+        });
+    }
+
     private void handleMediaControl(String action, long seekMs) {
         if (MainActivity.isActivityInForeground()) {
             MainActivity.dispatchNativeMediaAction(action, seekMs >= 0L ? (seekMs / 1000.0) : -1);
@@ -78,6 +265,29 @@ public class PlaybackNotificationService extends Service {
         }
         if ("toggle_like".equals(action)) {
             MainActivity.dispatchNativeMediaAction(action, -1);
+            return;
+        }
+        if (remoteVolumeMode && spotifyAccessToken != null && !spotifyAccessToken.isEmpty()) {
+            if ("pause".equals(action)) {
+                curPlaying = false;
+                publishNotification();
+                sendNativeSpotifyCommand("PUT", "/me/player/pause", true);
+            } else if ("play".equals(action)) {
+                curPlaying = true;
+                lastPositionUpdateRealtimeMs = SystemClock.elapsedRealtime();
+                publishNotification();
+                sendNativeSpotifyCommand("PUT", "/me/player/play", true);
+                scheduleRemoteConnectPoll();
+            } else if ("next".equals(action)) {
+                sendNativeSpotifyCommand("POST", "/me/player/next", true);
+            } else if ("prev".equals(action)) {
+                sendNativeSpotifyCommand("POST", "/me/player/previous", true);
+            } else if ("seek".equals(action) && seekMs >= 0L) {
+                curPositionMs = seekMs;
+                lastPositionUpdateRealtimeMs = SystemClock.elapsedRealtime();
+                publishNotification();
+                sendNativeSpotifyCommand("PUT", "/me/player/seek?position_ms=" + seekMs, false);
+            }
             return;
         }
         try {
@@ -166,19 +376,29 @@ public class PlaybackNotificationService extends Service {
                         public void onAdjustVolume(int direction) {
                             if (direction == 0) return;
                             int next = Math.max(0, Math.min(100, remoteVolumePct + (direction > 0 ? 6 : -6)));
+                            if (next == remoteVolumePct) return;
                             remoteVolumePct = next;
                             desiredRemoteVolumePct = next;
                             setCurrentVolume(next);
-                            MainActivity.dispatchRemoteVolumeToWeb(next);
+                            if (MainActivity.isActivityInForeground()) {
+                                MainActivity.dispatchRemoteVolumeToWeb(next);
+                            } else {
+                                sendNativeSpotifyCommand("PUT", "/me/player/volume?volume_percent=" + next, false);
+                            }
                         }
 
                         @Override
                         public void onSetVolumeTo(int volume) {
                             int next = Math.max(0, Math.min(100, volume));
+                            if (next == remoteVolumePct) return;
                             remoteVolumePct = next;
                             desiredRemoteVolumePct = next;
                             setCurrentVolume(next);
-                            MainActivity.dispatchRemoteVolumeToWeb(next);
+                            if (MainActivity.isActivityInForeground()) {
+                                MainActivity.dispatchRemoteVolumeToWeb(next);
+                            } else {
+                                sendNativeSpotifyCommand("PUT", "/me/player/volume?volume_percent=" + next, false);
+                            }
                         }
                     };
                     mediaSession.setPlaybackToRemote(remoteVolumeProvider);
@@ -187,9 +407,11 @@ public class PlaybackNotificationService extends Service {
                     remoteVolumePct = clamped;
                     remoteVolumeProvider.setCurrentVolume(clamped);
                 }
+                scheduleRemoteConnectPoll();
             } else if (remoteVolumeMode) {
                 remoteVolumeMode = false;
                 remoteVolumeProvider = null;
+                mainHandler.removeCallbacks(remoteConnectPollRunnable);
                 mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC);
             }
         } catch (Exception ignored) { }
@@ -299,6 +521,7 @@ public class PlaybackNotificationService extends Service {
             curPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, false);
             curDurationMs = Math.max(0L, intent.getLongExtra(EXTRA_DURATION_MS, 0L));
             curPositionMs = Math.max(0L, intent.getLongExtra(EXTRA_POSITION_MS, 0L));
+            lastPositionUpdateRealtimeMs = SystemClock.elapsedRealtime();
             if (intent.hasExtra(EXTRA_IS_LIKED)) {
                 curLiked = intent.getBooleanExtra(EXTRA_IS_LIKED, false);
             }
@@ -318,6 +541,7 @@ public class PlaybackNotificationService extends Service {
             }
 
             publishNotification();
+            scheduleRemoteConnectPoll();
         }
         return START_STICKY;
     }
@@ -483,6 +707,7 @@ public class PlaybackNotificationService extends Service {
             }
         } catch (Exception ignored) { }
         mainHandler.removeCallbacks(deferredDemoteForeground);
+        mainHandler.removeCallbacks(remoteConnectPollRunnable);
         isForegroundActive = false;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -499,10 +724,12 @@ public class PlaybackNotificationService extends Service {
             activeService = null;
         }
         mainHandler.removeCallbacks(deferredDemoteForeground);
+        mainHandler.removeCallbacks(remoteConnectPollRunnable);
         isForegroundActive = false;
         unregisterBecomingNoisy();
         releasePowerAndWifiLocks();
         artExecutor.shutdownNow();
+        remotePollExecutor.shutdownNow();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();
