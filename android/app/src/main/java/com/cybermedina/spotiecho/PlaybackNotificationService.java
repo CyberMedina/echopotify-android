@@ -22,6 +22,7 @@ import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.media.VolumeProviderCompat;
 import androidx.media.app.NotificationCompat.MediaStyle;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -46,7 +47,14 @@ public class PlaybackNotificationService extends Service {
     public static final String EXTRA_POSITION_MS = "positionMs";
     public static final String EXTRA_IS_LIKED = "isLiked";
 
+    private static volatile PlaybackNotificationService activeService = null;
+    private static volatile boolean desiredRemoteVolume = false;
+    private static volatile int desiredRemoteVolumePct = 50;
+
     private MediaSessionCompat mediaSession;
+    private VolumeProviderCompat remoteVolumeProvider = null;
+    private boolean remoteVolumeMode = false;
+    private int remoteVolumePct = 50;
     private final ExecutorService artExecutor = Executors.newSingleThreadExecutor();
 
     private PowerManager.WakeLock wakeLock;
@@ -128,6 +136,63 @@ public class PlaybackNotificationService extends Service {
             }
         });
         mediaSession.setActive(true);
+        activeService = this;
+        if (desiredRemoteVolume) {
+            applyRemoteVolumeMode(true, desiredRemoteVolumePct);
+        }
+    }
+
+    public static void setRemoteVolumeMode(boolean isRemote, int volumePct) {
+        final int clamped = Math.max(0, Math.min(100, volumePct));
+        desiredRemoteVolume = isRemote;
+        desiredRemoteVolumePct = clamped;
+        final PlaybackNotificationService svc = activeService;
+        if (svc != null) {
+            svc.mainHandler.post(() -> svc.applyRemoteVolumeMode(isRemote, clamped));
+        }
+    }
+
+    private void applyRemoteVolumeMode(boolean isRemote, int volumePct) {
+        if (mediaSession == null) return;
+        int clamped = Math.max(0, Math.min(100, volumePct));
+        try {
+            if (isRemote) {
+                if (!remoteVolumeMode || remoteVolumeProvider == null) {
+                    remoteVolumePct = clamped;
+                    remoteVolumeMode = true;
+                    remoteVolumeProvider = new VolumeProviderCompat(
+                            VolumeProviderCompat.VOLUME_CONTROL_ABSOLUTE, 100, clamped) {
+                        @Override
+                        public void onAdjustVolume(int direction) {
+                            if (direction == 0) return;
+                            int next = Math.max(0, Math.min(100, remoteVolumePct + (direction > 0 ? 6 : -6)));
+                            remoteVolumePct = next;
+                            desiredRemoteVolumePct = next;
+                            setCurrentVolume(next);
+                            MainActivity.dispatchRemoteVolumeToWeb(next);
+                        }
+
+                        @Override
+                        public void onSetVolumeTo(int volume) {
+                            int next = Math.max(0, Math.min(100, volume));
+                            remoteVolumePct = next;
+                            desiredRemoteVolumePct = next;
+                            setCurrentVolume(next);
+                            MainActivity.dispatchRemoteVolumeToWeb(next);
+                        }
+                    };
+                    mediaSession.setPlaybackToRemote(remoteVolumeProvider);
+                    mediaSession.setActive(true);
+                } else if (remoteVolumePct != clamped) {
+                    remoteVolumePct = clamped;
+                    remoteVolumeProvider.setCurrentVolume(clamped);
+                }
+            } else if (remoteVolumeMode) {
+                remoteVolumeMode = false;
+                remoteVolumeProvider = null;
+                mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC);
+            }
+        } catch (Exception ignored) { }
     }
 
     private void initPowerAndWifiLocks() {
@@ -430,6 +495,9 @@ public class PlaybackNotificationService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeService == this) {
+            activeService = null;
+        }
         mainHandler.removeCallbacks(deferredDemoteForeground);
         isForegroundActive = false;
         unregisterBecomingNoisy();

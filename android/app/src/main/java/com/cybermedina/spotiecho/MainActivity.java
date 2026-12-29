@@ -76,6 +76,9 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean isNetworkMetered = false;
     private volatile boolean isNetworkSaveData = false;
     private volatile boolean awaitingMicPermission = false;
+    private volatile boolean devicesModalOpen = false;
+    private volatile boolean remoteDeviceActive = false;
+    private volatile int remoteDeviceVolumePct = 50;
     private volatile String currentNetworkJson = "{\"type\":\"unknown\",\"isMetered\":false,\"online\":true,\"saveData\":false,\"downstreamKbps\":0}";
 
     private ImageView resumeSnapshotView;
@@ -337,6 +340,19 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void setSystemVolume(int percent) {
             setSystemMusicVolumePercent(percent);
+        }
+
+        @JavascriptInterface
+        public void setDevicesModalOpen(boolean open) {
+            devicesModalOpen = open;
+        }
+
+        @JavascriptInterface
+        public void setRemoteVolumeState(boolean isRemote, int volumePct) {
+            int clamped = Math.max(0, Math.min(100, volumePct));
+            remoteDeviceActive = isRemote;
+            remoteDeviceVolumePct = clamped;
+            PlaybackNotificationService.setRemoteVolumeMode(isRemote, clamped);
         }
 
         @JavascriptInterface
@@ -985,6 +1001,57 @@ public class MainActivity extends BridgeActivity {
         if (hasFocus) {
             applySystemBarsState();
         }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (devicesModalOpen && event != null) {
+            int code = event.getKeyCode();
+            if (code == android.view.KeyEvent.KEYCODE_VOLUME_UP || code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    boolean isUp = (code == android.view.KeyEvent.KEYCODE_VOLUME_UP);
+                    if (remoteDeviceActive) {
+                        int next = Math.max(0, Math.min(100, remoteDeviceVolumePct + (isUp ? 6 : -6)));
+                        remoteDeviceVolumePct = next;
+                        PlaybackNotificationService.setRemoteVolumeMode(true, next);
+                        dispatchRemoteVolumeToWeb(next);
+                    } else {
+                        try {
+                            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                            if (am != null) {
+                                // Flag 0: adjust local volume WITHOUT showing Android's system volume popup over the modal
+                                am.adjustStreamVolume(
+                                    AudioManager.STREAM_MUSIC,
+                                    isUp ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
+                                    0
+                                );
+                            }
+                        } catch (Exception ignored) { }
+                    }
+                    performNativeHaptic("tick");
+                }
+                // Consume both ACTION_DOWN and ACTION_UP so system volume UI stays hidden while modal is open
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    public static void dispatchRemoteVolumeToWeb(int pct) {
+        final int clamped = Math.max(0, Math.min(100, pct));
+        final MainActivity act = activeInstance.get();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        act.remoteDeviceVolumePct = clamped;
+        act.mainHandler.post(() -> {
+            try {
+                if (act.getBridge() != null && act.getBridge().getWebView() != null) {
+                    act.getBridge().getWebView().evaluateJavascript(
+                        "if(window.onNativeRemoteVolumeRequested){window.onNativeRemoteVolumeRequested(" + clamped + ");}",
+                        null
+                    );
+                }
+            } catch (Exception ignored) { }
+        });
     }
 
     @Override
