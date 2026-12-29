@@ -537,6 +537,23 @@ public class MobileLibrespotEngine {
             return false;
         }
         String clean = cmdLine.replace("\r", "").replace("\n", "").trim();
+        if ("TRANSFER_AWAY".equals(clean)) {
+            explicitlyPaused = true;
+            pendingReplayCmd = "";
+            pendingReplaySavedAtMs = 0L;
+            lastLoadCmd = "";
+            lastLoadCmdAtMs = 0L;
+            ttfaDone = true;
+            long posNow = computeCurrentPositionMs();
+            isTrackPlaying = false;
+            isTrackLoading = false;
+            pcmBytesSinceBase = 0L;
+            lastPcmWriteRealtimeMs = 0L;
+            pauseAndFlushAudio();
+            syncNativeNotificationFromEngine(false, posNow);
+            recordDiag("INFO", "TRANSFER_AWAY -> local engine standby (no auto-resume)");
+            return true;
+        }
         boolean isLoadCmd = clean.startsWith("LOAD_TRACKS|") || clean.startsWith("LOAD_CONTEXT|") || clean.startsWith("LOAD_RADIO|");
         if (!isSpircReady()) {
             if ("PAUSE".equals(clean)) {
@@ -659,7 +676,8 @@ public class MobileLibrespotEngine {
         if (pendingReplayCmd != null && !pendingReplayCmd.isEmpty() && (now - pendingReplaySavedAtMs) < 5_000L) {
             return;
         }
-        if (!lastLoadCmd.isEmpty() && (now - lastLoadCmdAtMs) < 10_000L) {
+        long resumePos = computeCurrentPositionMs();
+        if (!lastLoadCmd.isEmpty() && (now - lastLoadCmdAtMs) < 10_000L && resumePos <= 1_500L && isTrackLoading && !isTrackPlaying) {
             pendingReplayCmd = lastLoadCmd;
             pendingReplaySavedAtMs = now;
             Log.w(TAG, "Saved recent LOAD command to replay after " + reason);
@@ -668,7 +686,6 @@ public class MobileLibrespotEngine {
         if (!(isTrackPlaying || isTrackLoading)) return;
         String tid = currentTrackId == null ? "" : currentTrackId.trim();
         if (tid.isEmpty()) return;
-        long resumePos = computeCurrentPositionMs();
         String cmd = buildResumeCommand(tid, resumePos);
         pendingReplayCmd = cmd;
         pendingReplaySavedAtMs = now;
@@ -1623,10 +1640,21 @@ public class MobileLibrespotEngine {
                         } else if ("session_disconnected".equals(evt)) {
                             long posAtDrop = engine.computeCurrentPositionMs();
                             engine.spircReady = false;
-                            engine.recordDiag("WARN", "session_disconnected (lastLoad=" + engine.lastLoadCmd + ")");
+                            boolean onlineNow = engine.hasActiveInternet();
+                            engine.recordDiag("WARN", "session_disconnected (online=" + onlineNow + ")");
                             engine.emitNativeErrorEvent("session_disconnected", "Librespot session disconnected");
-                            engine.savePendingResumeIfPlaying("session_disconnected");
-                            if (engine.isTrackPlaying) {
+                            if (!onlineNow) {
+                                // Genuine network outage while playing -> preserve position for resume once back online
+                                engine.savePendingResumeIfPlaying("session_disconnected");
+                            } else {
+                                // Online session_disconnected typically means another Spotify Connect device took over playback:
+                                // NEVER auto-resume or steal playback back! Reconnect Spirc quietly in standby.
+                                engine.explicitlyPaused = true;
+                                engine.pendingReplayCmd = "";
+                                engine.pendingReplaySavedAtMs = 0L;
+                                engine.lastLoadCmd = "";
+                            }
+                            if (engine.isTrackPlaying || engine.isTrackLoading) {
                                 engine.isTrackPlaying = false;
                                 engine.isTrackLoading = false;
                                 engine.pauseAndFlushAudio();
