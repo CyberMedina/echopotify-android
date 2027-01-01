@@ -33,13 +33,14 @@ import ai.onnxruntime.OrtSession;
 
 /**
  * Real-time studio-quality UVR MDX-Net vocal separation engine powered by
- * Qualcomm Hexagon HTP NPU (ONNX Runtime QNN Execution Provider) and native 44.1 kHz
- * asynchronous ring-buffer streaming (ported from 22cms/sing-for-android architecture).
+ * Qualcomm QNN Execution Provider (Hexagon HTP FP16 on V73+ SoCs, Adreno QNN GPU FP16 on
+ * Snapdragon V68/V69 such as Galaxy S22 SM8450) and native 44.1 kHz asynchronous ring-buffer
+ * streaming (ported from 22cms/sing-for-android architecture).
  *
- * Supported models (native 44.1 kHz, zero resampling):
- * - kara_2   : UVR_MDXNET_KARA_2_qdq16.onnx (26 MB, 14.80 dB Inst SDR — removes lead vocal,
+ * Supported models (native 44.1 kHz, zero resampling, FP32 I/O + FP16 internal compute):
+ * - kara_2   : UVR_MDXNET_KARA_2_fp16.onnx (26 MB, 14.80 dB Inst SDR — removes lead vocal,
  *              preserves backing vocals & harmonies, identical to Apple Music Sing!)
- * - mdx_9703 : UVR_MDXNET_1_9703_qdq16.onnx (15 MB, 9.70 dB Vocal / 14.85 dB Inst SDR —
+ * - mdx_9703 : UVR_MDXNET_1_9703_fp16.onnx (15 MB, 9.70 dB Vocal / 14.85 dB Inst SDR —
  *              removes all vocals cleanly)
  */
 public final class MdxNetVocalEngine {
@@ -49,8 +50,8 @@ public final class MdxNetVocalEngine {
     public enum ModelProfile {
         KARA_2(
             "kara_2",
-            "UVR_MDXNET_KARA_2_qdq16.onnx",
-            "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/UVR_MDXNET_KARA_2_qdq16.onnx",
+            "UVR_MDXNET_KARA_2_fp16.onnx",
+            "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/UVR_MDXNET_KARA_2_fp16.onnx",
             20_000_000L,
             5120,
             1.065f,
@@ -58,8 +59,8 @@ public final class MdxNetVocalEngine {
         ),
         MDX_9703(
             "mdx_9703",
-            "UVR_MDXNET_1_9703_qdq16.onnx",
-            "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/UVR_MDXNET_1_9703_qdq16.onnx",
+            "UVR_MDXNET_1_9703_fp16.onnx",
+            "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/UVR_MDXNET_1_9703_fp16.onnx",
             12_000_000L,
             6144,
             1.035f,
@@ -100,10 +101,17 @@ public final class MdxNetVocalEngine {
     private static final int MAX_BUFFER_AHEAD = CHUNK_SAMPLES + HOP_SAMPLES;    // 478,140 (~10.84 s)
     private static final long STARVE_HOLD_MS = 280L;
 
-    // Matches Qualcomm Snapdragon SoCs with Hexagon Tensor Processor (HTP):
+    // Matches Qualcomm Snapdragon SoCs with QNN HTP/GPU support:
     // SM8350..SM8975 (888, 8 Gen 1/2/3, 8 Elite), SM7325..SM7675, SM6450..SM6475, QCS/QCM 6/8xxx
     private static final Pattern HTP_SOC_PATTERN = Pattern.compile(
         "\\b(?:S[MC]8[3-9]\\d{2}|SM7[3-9]\\d{2}|SM6[4-9]\\d{2}|SC8[3-9]\\d{2}|QC[SM][68]\\d{3})",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    // Matches Snapdragon SoCs with Hexagon V73+ (native HTP FP16 support):
+    // SM8550 (8 Gen 2), SM8635 (8s Gen 3), SM8650 (8 Gen 3), SM8735/SM8750 (8 Elite), SM8850+, SM7675, SC8380
+    private static final Pattern HTP_V73_PLUS_PATTERN = Pattern.compile(
+        "\\b(?:SM8[5-9]\\d{2}|SM7675|SC8380|kalama|pineapple|cliffs|sun)",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -180,7 +188,9 @@ public final class MdxNetVocalEngine {
         this.qnnHtpSupported = detectQnnHtpSupport(this.appContext, this.detectedSoc);
         File f = getModelFile(activeProfile);
         this.modelReady = f.exists() && f.length() >= activeProfile.minBytes;
-        Log.i(TAG, "MdxNetVocalEngine init: soc=" + detectedSoc + ", qnnHtpSupported=" + qnnHtpSupported
+        this.ioExecutor.execute(this::cleanupLegacyQdqFiles);
+        Log.i(TAG, "MdxNetVocalEngine init: soc=" + detectedSoc + ", qnnSupported=" + qnnHtpSupported
+            + ", htpFp16Capable=" + isHtpFp16CapableSoc(detectedSoc)
             + ", model=" + activeProfile.id + ", modelReady=" + modelReady);
     }
 
@@ -253,7 +263,30 @@ public final class MdxNetVocalEngine {
     private File getContextCacheFile(ModelProfile profile) {
         File dir = new File(appContext.getFilesDir(), "models");
         if (!dir.exists()) dir.mkdirs();
-        return new File(dir, profile.id + "_qnn_htp_v1.ctx.onnx");
+        return new File(dir, profile.id + "_qnn_htp_fp16_v2.ctx.onnx");
+    }
+
+    private void cleanupLegacyQdqFiles() {
+        File dir = new File(appContext.getFilesDir(), "models");
+        if (!dir.exists()) return;
+        String[] legacy = new String[]{
+            "UVR_MDXNET_KARA_2_qdq16.onnx",
+            "UVR_MDXNET_KARA_2_qdq16.onnx.part",
+            "UVR_MDXNET_1_9703_qdq16.onnx",
+            "UVR_MDXNET_1_9703_qdq16.onnx.part",
+            "kara_2_qnn_htp_v1.ctx.onnx",
+            "kara_2_qnn_htp_v1.ctx.onnx.tmp",
+            "mdx_9703_qnn_htp_v1.ctx.onnx",
+            "mdx_9703_qnn_htp_v1.ctx.onnx.tmp"
+        };
+        for (String name : legacy) {
+            File f = new File(dir, name);
+            if (f.exists()) {
+                if (f.delete()) {
+                    Log.i(TAG, "Removed legacy QDQ16 file: " + name);
+                }
+            }
+        }
     }
 
     public void setModelProfile(ModelProfile profile) {
@@ -459,10 +492,6 @@ public final class MdxNetVocalEngine {
             notifyEvent("mdx_qnn_compiling");
 
             try {
-                // 1. Set FastRPC DSP search paths & preload QNN vendor/stub libs BEFORE QNN init
-                setupFastRpcEnv(nativeLibDir);
-                preloadQnnHtpLibraries(nativeLibDir, detectedSoc);
-
                 if (ortEnv == null) {
                     ortEnv = OrtEnvironment.getEnvironment();
                 }
@@ -470,102 +499,148 @@ public final class MdxNetVocalEngine {
                 OrtSession session = null;
                 String provider = "none";
                 String htpPath = new File(nativeLibDir, "libQnnHtp.so").getAbsolutePath();
+                String gpuPath = new File(nativeLibDir, "libQnnGpu.so").getAbsolutePath();
+                boolean hasHtp = new File(htpPath).exists();
+                boolean hasGpu = new File(gpuPath).exists();
+                boolean htpFp16Capable = isHtpFp16CapableSoc(detectedSoc);
                 File ctxFile = getContextCacheFile(profile);
-                StringBuilder htpErrors = new StringBuilder();
+                StringBuilder qnnErrors = new StringBuilder();
 
-                if (!new File(htpPath).exists()) {
-                    htpErrors.append("missing_libQnnHtp;");
-                }
+                // Path A: Hexagon HTP FP16 NPU (requires Hexagon V73+, e.g., Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite)
+                if (htpFp16Capable && hasHtp) {
+                    setupFastRpcEnv(nativeLibDir);
+                    preloadQnnHtpLibraries(nativeLibDir, detectedSoc);
 
-                // Attempt 1: Load cached compiled QNN HTP context binary (~200ms startup)
-                if (ctxFile.exists() && ctxFile.length() > 1_000_000L && new File(htpPath).exists()) {
-                    try {
-                        session = createQnnSession(ortEnv, ctxFile.getAbsolutePath(), htpPath, true, null, true);
-                        provider = "qnn_htp_cached";
-                        Log.i(TAG, "Loaded cached QNN HTP context for " + profile.id);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "Cached QNN HTP context invalid, recompiling: " + t.getMessage());
-                        //noinspection ResultOfMethodCallIgnored
-                        ctxFile.delete();
-                    }
-                }
-
-                // Attempt 2: Compile fresh QNN HTP session (strict NPU, no CPU fallback) + context cache
-                if (session == null && new File(htpPath).exists()) {
-                    File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
-                    if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
-                        tmpCtx.delete();
-                    try {
-                        long t0 = SystemClock.elapsedRealtime();
-                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, false, tmpCtx.getAbsolutePath(), false);
-                        if (tmpCtx.exists() && tmpCtx.length() > 1_000_000L) {
-                            if (ctxFile.exists()) //noinspection ResultOfMethodCallIgnored
-                                ctxFile.delete();
+                    // A1: Load cached compiled QNN HTP context binary (~200ms startup)
+                    if (ctxFile.exists() && ctxFile.length() > 1_000_000L) {
+                        try {
+                            session = createQnnSession(ortEnv, ctxFile.getAbsolutePath(), htpPath, true, true, null, true);
+                            provider = "qnn_htp_fp16_cached";
+                            Log.i(TAG, "Loaded cached QNN HTP FP16 context for " + profile.id);
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Cached QNN HTP context invalid, recompiling: " + t.getMessage());
                             //noinspection ResultOfMethodCallIgnored
-                            tmpCtx.renameTo(ctxFile);
+                            ctxFile.delete();
                         }
-                        provider = "qnn_htp_strict";
-                        Log.i(TAG, "Compiled strict QNN HTP session for " + profile.id
-                            + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
-                    } catch (Throwable t) {
-                        //noinspection ResultOfMethodCallIgnored
-                        tmpCtx.delete();
-                        String msg = shortErr(t);
-                        htpErrors.append("strict:").append(msg).append("; ");
-                        Log.w(TAG, "Strict QNN HTP failed: " + msg);
                     }
-                }
 
-                // Attempt 3: Partitioned QNN HTP (allows CPU Q/DQ boundary ops, heavy Conv/UNet on HTP NPU) + context cache
-                if (session == null && new File(htpPath).exists()) {
-                    File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
-                    if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
-                        tmpCtx.delete();
-                    try {
-                        long t0 = SystemClock.elapsedRealtime();
-                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, tmpCtx.getAbsolutePath(), false);
-                        if (tmpCtx.exists() && tmpCtx.length() > 1_000_000L) {
-                            if (ctxFile.exists()) //noinspection ResultOfMethodCallIgnored
-                                ctxFile.delete();
+                    // A2: Compile fresh QNN HTP FP16 session (strict NPU, no CPU fallback) + context cache
+                    if (session == null) {
+                        File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
+                        if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
+                            tmpCtx.delete();
+                        try {
+                            long t0 = SystemClock.elapsedRealtime();
+                            session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, false, tmpCtx.getAbsolutePath(), false);
+                            if (tmpCtx.exists() && tmpCtx.length() > 1_000_000L) {
+                                if (ctxFile.exists()) //noinspection ResultOfMethodCallIgnored
+                                    ctxFile.delete();
+                                //noinspection ResultOfMethodCallIgnored
+                                tmpCtx.renameTo(ctxFile);
+                            }
+                            provider = "qnn_htp_fp16_strict";
+                            Log.i(TAG, "Compiled strict QNN HTP FP16 session for " + profile.id
+                                + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                        } catch (Throwable t) {
                             //noinspection ResultOfMethodCallIgnored
-                            tmpCtx.renameTo(ctxFile);
+                            tmpCtx.delete();
+                            String msg = shortErr(t);
+                            qnnErrors.append("htp_strict:").append(msg).append("; ");
+                            Log.w(TAG, "Strict QNN HTP FP16 failed: " + msg);
                         }
-                        provider = "qnn_htp_mixed";
-                        Log.i(TAG, "Compiled partitioned QNN HTP session for " + profile.id
-                            + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
-                    } catch (Throwable t) {
-                        //noinspection ResultOfMethodCallIgnored
-                        tmpCtx.delete();
-                        String msg = shortErr(t);
-                        htpErrors.append("mixed:").append(msg).append("; ");
-                        Log.w(TAG, "Partitioned QNN HTP failed: " + msg);
                     }
+
+                    // A3: Partitioned QNN HTP FP16 + context cache
+                    if (session == null) {
+                        File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
+                        if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
+                            tmpCtx.delete();
+                        try {
+                            long t0 = SystemClock.elapsedRealtime();
+                            session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, true, tmpCtx.getAbsolutePath(), false);
+                            if (tmpCtx.exists() && tmpCtx.length() > 1_000_000L) {
+                                if (ctxFile.exists()) //noinspection ResultOfMethodCallIgnored
+                                    ctxFile.delete();
+                                //noinspection ResultOfMethodCallIgnored
+                                tmpCtx.renameTo(ctxFile);
+                            }
+                            provider = "qnn_htp_fp16_mixed";
+                            Log.i(TAG, "Compiled partitioned QNN HTP FP16 session for " + profile.id
+                                + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                        } catch (Throwable t) {
+                            //noinspection ResultOfMethodCallIgnored
+                            tmpCtx.delete();
+                            String msg = shortErr(t);
+                            qnnErrors.append("htp_mixed:").append(msg).append("; ");
+                            Log.w(TAG, "Partitioned QNN HTP FP16 failed: " + msg);
+                        }
+                    }
+
+                    // A4: Partitioned QNN HTP FP16 without context cache
+                    if (session == null) {
+                        try {
+                            long t0 = SystemClock.elapsedRealtime();
+                            session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, true, null, false);
+                            provider = "qnn_htp_fp16_nocache";
+                            Log.i(TAG, "Initialized QNN HTP FP16 (no-cache) session for " + profile.id
+                                + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                        } catch (Throwable t) {
+                            String msg = shortErr(t);
+                            qnnErrors.append("htp_nocache:").append(msg).append("; ");
+                            Log.w(TAG, "QNN HTP FP16 (no-cache) failed: " + msg);
+                        }
+                    }
+                } else if (!htpFp16Capable) {
+                    Log.i(TAG, "SoC " + detectedSoc + " is pre-V73 HTP; routing FP16 MDX-Net directly to Adreno QNN GPU");
                 }
 
-                // Attempt 4: Partitioned QNN HTP WITHOUT ep.context_enable (in case context serialization fails on ORT 1.21)
-                if (session == null && new File(htpPath).exists()) {
+                // Path B: Adreno QNN GPU FP16 (primary path for Snapdragon 888 / 8 Gen 1 V68/V69 like Galaxy S22,
+                // and automatic fallback if HTP FP16 fails on V73+ devices).
+                // Note: QNN GPU runs FP16 models natively via OpenCL without quantization and does not use EP context caching.
+                if (session == null && hasGpu) {
+                    preloadQnnGpuLibraries(nativeLibDir);
+
+                    // B1: Strict Adreno GPU (no CPU fallback) — guarantees real hardware acceleration
                     try {
                         long t0 = SystemClock.elapsedRealtime();
-                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, null, false);
-                        provider = "qnn_htp_nocache";
-                        Log.i(TAG, "Initialized QNN HTP (no-cache) session for " + profile.id
+                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), gpuPath, false, false, null, false);
+                        provider = "qnn_gpu_strict";
+                        Log.i(TAG, "Initialized strict QNN GPU FP16 session for " + profile.id
                             + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
                     } catch (Throwable t) {
                         String msg = shortErr(t);
-                        htpErrors.append("nocache:").append(msg);
-                        Log.w(TAG, "QNN HTP (no-cache) failed: " + msg);
+                        qnnErrors.append("gpu_strict:").append(msg).append("; ");
+                        Log.w(TAG, "Strict QNN GPU FP16 failed: " + msg);
                     }
+
+                    // B2: Partitioned Adreno GPU (allows boundary FP32<->FP16 Cast ops on CPU;
+                    // protected by the >6000ms chunk-1 silent-CPU bailout in workerLoop)
+                    if (session == null) {
+                        try {
+                            long t0 = SystemClock.elapsedRealtime();
+                            session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), gpuPath, false, true, null, false);
+                            provider = "qnn_gpu_mixed";
+                            Log.i(TAG, "Initialized partitioned QNN GPU FP16 session for " + profile.id
+                                + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                        } catch (Throwable t) {
+                            String msg = shortErr(t);
+                            qnnErrors.append("gpu_mixed:").append(msg);
+                            Log.w(TAG, "Partitioned QNN GPU FP16 failed: " + msg);
+                        }
+                    }
+                } else if (session == null && !hasGpu) {
+                    qnnErrors.append("missing_libQnnGpu");
                 }
 
                 if (session == null) {
-                    lastError = htpErrors.length() > 0 ? htpErrors.toString() : "qnn_htp_unavailable";
+                    lastError = qnnErrors.length() > 0 ? qnnErrors.toString() : "qnn_unavailable";
                     unavailable = true;
                     compiling = false;
                     notifyEvent("mdx_unavailable");
                     return;
                 }
 
-                // Allocate ring & STFT buffers lazily once NPU session succeeds
+                // Allocate ring & STFT buffers lazily once QNN session succeeds
                 allocatePipelineBuffersLocked(profile);
 
                 inputName = session.getInputNames().iterator().next();
@@ -584,7 +659,7 @@ public final class MdxNetVocalEngine {
 
                 startWorkerIfNeededLocked();
                 resetRing();
-                Log.i(TAG, "MDX-Net NPU engine READY: model=" + profile.id + ", provider=" + provider);
+                Log.i(TAG, "MDX-Net QNN engine READY: model=" + profile.id + ", provider=" + provider);
                 notifyEvent("mdx_loaded");
             } catch (Throwable t) {
                 lastError = "mdx_init:" + shortErr(t);
@@ -597,12 +672,43 @@ public final class MdxNetVocalEngine {
         }
     }
 
+    private static boolean isHtpFp16CapableSoc(String socInfo) {
+        return socInfo != null && !socInfo.isEmpty() && HTP_V73_PLUS_PATTERN.matcher(socInfo).find();
+    }
+
     private static String shortErr(Throwable t) {
         if (t == null) return "unknown";
         String m = t.getMessage();
         if (m == null || m.isEmpty()) return t.getClass().getSimpleName();
         m = m.replace('\n', ' ').replace('\r', ' ').trim();
-        return m.length() > 140 ? m.substring(0, 140) : m;
+        return m.length() > 180 ? m.substring(0, 180) : m;
+    }
+
+    private static void preloadQnnGpuLibraries(String nativeLibDir) {
+        // Preload Adreno OpenCL userspace driver + QNN GPU backend before ORT dlopens libQnnGpu.so
+        try {
+            System.loadLibrary("OpenCL");
+            Log.i(TAG, "Preloaded system libOpenCL.so");
+        } catch (Throwable ignored) {
+            try {
+                File vendorOcl = new File("/vendor/lib64/libOpenCL.so");
+                if (vendorOcl.exists()) {
+                    System.load(vendorOcl.getAbsolutePath());
+                    Log.i(TAG, "Preloaded vendor libOpenCL.so");
+                }
+            } catch (Throwable ignored2) { }
+        }
+        for (String name : new String[]{"libQnnSystem.so", "libQnnGpu.so"}) {
+            File f = new File(nativeLibDir, name);
+            if (f.exists() && f.length() > 0L) {
+                try {
+                    System.load(f.getAbsolutePath());
+                    Log.i(TAG, "Preloaded QNN GPU lib: " + name);
+                } catch (Throwable t) {
+                    Log.w(TAG, "Preload failed for " + name + ": " + t.getMessage());
+                }
+            }
+        }
     }
 
     private static void preloadQnnHtpLibraries(String nativeLibDir, String socInfo) {
@@ -643,7 +749,8 @@ public final class MdxNetVocalEngine {
     private OrtSession createQnnSession(
         OrtEnvironment env,
         String modelPath,
-        String htpBackendPath,
+        String backendPath,
+        boolean isHtp,
         boolean allowCpuFallback,
         String contextOutputPath,
         boolean isContextModel
@@ -656,7 +763,7 @@ public final class MdxNetVocalEngine {
             if (!allowCpuFallback) {
                 opts.addConfigEntry("session.disable_cpu_ep_fallback", "1");
             }
-            if (contextOutputPath != null && !isContextModel) {
+            if (isHtp && contextOutputPath != null && !isContextModel) {
                 opts.addConfigEntry("ep.context_enable", "1");
                 opts.addConfigEntry("ep.context_embed_mode", "1");
                 opts.addConfigEntry("ep.context_file_path", contextOutputPath);
@@ -667,8 +774,13 @@ public final class MdxNetVocalEngine {
             } catch (Throwable ignored) { }
 
             Map<String, String> qnnOpts = new HashMap<>();
-            qnnOpts.put("backend_path", htpBackendPath);
-            qnnOpts.put("htp_performance_mode", "burst");
+            qnnOpts.put("backend_path", backendPath);
+            if (isHtp) {
+                qnnOpts.put("htp_performance_mode", "burst");
+                qnnOpts.put("enable_htp_fp16_precision", "1");
+            } else {
+                qnnOpts.put("qnn_context_priority", "high");
+            }
             opts.addQnn(qnnOpts);
             return env.createSession(modelPath, opts);
         } finally {
