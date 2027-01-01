@@ -169,6 +169,9 @@ public class KaraokeVocalSeparator {
     private final BiquadFilter midHpL = new BiquadFilter();
     private final BiquadFilter midHpR = new BiquadFilter();
 
+    // High-definition native 44.1 kHz UVR MDX-Net engine (Qualcomm QNN Hexagon HTP NPU)
+    private final MdxNetVocalEngine mdxEngine;
+
     public KaraokeVocalSeparator(Context context, EventListener listener) {
         this.appContext = context.getApplicationContext();
         this.listener = listener;
@@ -176,6 +179,7 @@ public class KaraokeVocalSeparator {
         initDspFilters();
         File f = getModelFile();
         this.modelReady = f.exists() && f.length() >= MIN_MODEL_BYTES;
+        this.mdxEngine = new MdxNetVocalEngine(this.appContext, this::emitStatusEvent);
     }
 
     private void initFftAndWindowTables() {
@@ -274,6 +278,11 @@ public class KaraokeVocalSeparator {
         return 0;
     }
 
+    private boolean wantsMdxMode() {
+        return "auto".equals(engineMode) || "mdx".equals(engineMode)
+            || "kara2".equals(engineMode) || "mdx9703".equals(engineMode);
+    }
+
     public void setEnabled(boolean enable, float vocalLevel) {
         float clamped = Math.max(0.0f, Math.min(1.0f, vocalLevel));
         boolean wasEnabled = this.enabled;
@@ -285,12 +294,16 @@ public class KaraokeVocalSeparator {
             this.aiRetryAtRealtimeMs = 0L;
             this.slowBlockStreak = 0;
             this.pendingReset = true;
+            if (wantsMdxMode() && mdxEngine.isHardwareSupported()) {
+                mdxEngine.setActive(true, clamped);
+            }
             if (modelReady && !"dsp".equals(engineMode)) {
                 ioExecutor.execute(this::ensureSessionLoaded);
             } else if (!modelReady && !"dsp".equals(engineMode) && !downloading) {
                 downloadModelAsync();
             }
         } else if (!enable && wasEnabled) {
+            mdxEngine.setActive(false, clamped);
             this.activeEngine = "off";
             this.pendingReset = true;
         }
@@ -302,8 +315,19 @@ public class KaraokeVocalSeparator {
     }
 
     public void setEngineMode(String mode) {
-        if ("ai".equals(mode) || "dsp".equals(mode) || "auto".equals(mode)) {
+        if ("ai".equals(mode) || "bandscnet".equals(mode) || "dsp".equals(mode) || "auto".equals(mode)
+            || "mdx".equals(mode) || "kara2".equals(mode) || "mdx9703".equals(mode)) {
             this.engineMode = mode;
+            if ("mdx9703".equals(mode)) {
+                mdxEngine.setModelProfile(MdxNetVocalEngine.ModelProfile.MDX_9703);
+            } else if ("kara2".equals(mode) || "mdx".equals(mode) || "auto".equals(mode)) {
+                mdxEngine.setModelProfile(MdxNetVocalEngine.ModelProfile.KARA_2);
+            }
+            if (wantsMdxMode() && mdxEngine.isHardwareSupported() && enabled) {
+                mdxEngine.setActive(true, targetVocalLevel);
+            } else if (!wantsMdxMode()) {
+                mdxEngine.setActive(false, targetVocalLevel);
+            }
             if (!"dsp".equals(mode)) {
                 this.aiAutoThrottled = false;
                 this.aiRetryAtRealtimeMs = 0L;
@@ -318,9 +342,13 @@ public class KaraokeVocalSeparator {
 
     public void reset() {
         this.pendingReset = true;
+        mdxEngine.reset();
     }
 
     public void downloadModelAsync() {
+        if (wantsMdxMode() && mdxEngine.isHardwareSupported() && !mdxEngine.isModelReady() && !mdxEngine.isDownloading()) {
+            mdxEngine.downloadModelAsync();
+        }
         if (downloading) return;
         File existing = getModelFile();
         if (existing.exists() && existing.length() >= MIN_MODEL_BYTES) {
@@ -404,6 +432,7 @@ public class KaraokeVocalSeparator {
 
     public boolean deleteModel() {
         closeSession();
+        mdxEngine.deleteModels();
         File f = getModelFile();
         boolean deleted = !f.exists() || f.delete();
         modelReady = false;
@@ -553,6 +582,7 @@ public class KaraokeVocalSeparator {
     }
 
     public void closeSession() {
+        mdxEngine.closeSession();
         synchronized (modelLock) {
             closeSessionLocked();
         }
@@ -607,6 +637,16 @@ public class KaraokeVocalSeparator {
             }
         }
 
+        // Tier 1: High-definition native 44.1 kHz UVR MDX-Net on Qualcomm Hexagon HTP NPU
+        if (wantsMdxMode() && mdxEngine.isReadyToProcess()) {
+            if (!"mdx_npu".equals(activeEngine)) {
+                activeEngine = "mdx_npu";
+                mdxEngine.reset();
+                emitStatusEvent("engine_mdx_npu");
+            }
+            return mdxEngine.processPcmS16LE(input, alignedBytes, outLen, targetVocalLevel);
+        }
+
         if (aiAutoThrottled && !"dsp".equals(engineMode) && aiRetryAtRealtimeMs > 0L
             && SystemClock.elapsedRealtime() >= aiRetryAtRealtimeMs) {
             aiAutoThrottled = false;
@@ -618,6 +658,7 @@ public class KaraokeVocalSeparator {
             emitStatusEvent("ai_recover");
         }
 
+        // Tier 2: Low-latency Band-SCNet on ORT CPU EP (instant fallback while MDX downloads/compiles or on non-QNN SoCs)
         boolean wantAi = !"dsp".equals(engineMode) && !aiAutoThrottled && ortSession != null;
         if (wantAi) {
             if (!"ai".equals(activeEngine)) {
@@ -626,6 +667,7 @@ public class KaraokeVocalSeparator {
             }
             return processAiChunk(input, alignedBytes, outLen);
         } else {
+            // Tier 3: Zero-latency 3-band Mid/Side DSP (only while downloading models)
             if (!"dsp".equals(activeEngine)) {
                 activeEngine = "dsp";
                 emitStatusEvent("engine_dsp");
@@ -1067,28 +1109,50 @@ public class KaraokeVocalSeparator {
         return (short) v;
     }
 
+    private static String escapeJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ");
+    }
+
     public String getStatusJson(String eventName) {
-        String safeErr = lastError == null ? "" : lastError.replace("\\", "\\\\").replace("\"", "\\\"");
+        boolean mdxActive = "mdx_npu".equals(activeEngine);
+        boolean anyDownloading = downloading || mdxEngine.isDownloading();
+        int effProgress = mdxEngine.isDownloading() ? mdxEngine.getDownloadProgress() : downloadProgress;
+        boolean effModelReady = modelReady || mdxEngine.isModelReady();
+        float effRtf = mdxActive ? mdxEngine.getSmoothedRtf() : smoothedRtf;
+        float effInferMs = mdxActive ? mdxEngine.getLastChunkMs() : lastInferMs;
+        String err = (lastError != null && !lastError.isEmpty()) ? lastError : mdxEngine.getLastError();
         return String.format(Locale.US,
             "{\"event\":\"%s\",\"enabled\":%s,\"vocalLevel\":%.3f,\"modelReady\":%s,\"downloading\":%s,"
                 + "\"progress\":%d,\"engineMode\":\"%s\",\"activeEngine\":\"%s\",\"rtf\":%.2f,"
                 + "\"inferMs\":%.1f,\"avgInferMs\":%.1f,\"maxInferMs\":%.1f,\"threads\":%d,"
-                + "\"autoThrottled\":%s,\"error\":\"%s\"}",
+                + "\"mdxSupported\":%s,\"mdxModel\":\"%s\",\"mdxProvider\":\"%s\",\"mdxCompiling\":%s,"
+                + "\"mdxChunkMs\":%.1f,\"mdxNpuMs\":%.1f,\"mdxStftMs\":%.1f,\"mdxIstftMs\":%.1f,"
+                + "\"soc\":\"%s\",\"autoThrottled\":%s,\"error\":\"%s\"}",
             eventName != null ? eventName : "status",
             enabled ? "true" : "false",
             targetVocalLevel,
-            modelReady ? "true" : "false",
-            downloading ? "true" : "false",
-            downloadProgress,
+            effModelReady ? "true" : "false",
+            anyDownloading ? "true" : "false",
+            effProgress,
             engineMode,
             activeEngine,
-            smoothedRtf,
-            lastInferMs,
+            effRtf,
+            effInferMs,
             avgInferMs,
             maxInferMs,
             cpuThreads,
+            mdxEngine.isHardwareSupported() ? "true" : "false",
+            escapeJson(mdxEngine.getActiveModelId()),
+            escapeJson(mdxEngine.getActiveProvider()),
+            mdxEngine.isCompiling() ? "true" : "false",
+            mdxEngine.getLastChunkMs(),
+            mdxEngine.getLastNpuMs(),
+            mdxEngine.getLastStftMs(),
+            mdxEngine.getLastIstftMs(),
+            escapeJson(mdxEngine.getDetectedSoc()),
             aiAutoThrottled ? "true" : "false",
-            safeErr
+            escapeJson(err)
         );
     }
 

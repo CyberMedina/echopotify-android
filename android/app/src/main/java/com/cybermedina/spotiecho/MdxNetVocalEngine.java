@@ -1,0 +1,1090 @@
+package com.cybermedina.spotiecho;
+
+import android.content.Context;
+import android.os.Build;
+import android.os.Process;
+import android.os.SystemClock;
+import android.system.Os;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
+
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
+
+/**
+ * Real-time studio-quality UVR MDX-Net vocal separation engine powered by
+ * Qualcomm Hexagon HTP NPU (ONNX Runtime QNN Execution Provider) and native 44.1 kHz
+ * asynchronous ring-buffer streaming (ported from 22cms/sing-for-android architecture).
+ *
+ * Supported models (native 44.1 kHz, zero resampling):
+ * - kara_2   : UVR_MDXNET_KARA_2_qdq16.onnx (26 MB, 14.80 dB Inst SDR — removes lead vocal,
+ *              preserves backing vocals & harmonies, identical to Apple Music Sing!)
+ * - mdx_9703 : UVR_MDXNET_1_9703_qdq16.onnx (15 MB, 9.70 dB Vocal / 14.85 dB Inst SDR —
+ *              removes all vocals cleanly)
+ */
+public final class MdxNetVocalEngine {
+
+    private static final String TAG = "SpotiEchoMdxNpu";
+
+    public enum ModelProfile {
+        KARA_2(
+            "kara_2",
+            "UVR_MDXNET_KARA_2_qdq16.onnx",
+            "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/UVR_MDXNET_KARA_2_qdq16.onnx",
+            20_000_000L,
+            5120,
+            1.065f,
+            true
+        ),
+        MDX_9703(
+            "mdx_9703",
+            "UVR_MDXNET_1_9703_qdq16.onnx",
+            "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/UVR_MDXNET_1_9703_qdq16.onnx",
+            12_000_000L,
+            6144,
+            1.035f,
+            false
+        );
+
+        public final String id;
+        public final String fileName;
+        public final String downloadUrl;
+        public final long minBytes;
+        public final int fftSize;
+        public final float compensation;
+        public final boolean isInstrumental;
+
+        ModelProfile(String id, String fileName, String downloadUrl, long minBytes,
+                     int fftSize, float compensation, boolean isInstrumental) {
+            this.id = id;
+            this.fileName = fileName;
+            this.downloadUrl = downloadUrl;
+            this.minBytes = minBytes;
+            this.fftSize = fftSize;
+            this.compensation = compensation;
+            this.isInstrumental = isInstrumental;
+        }
+    }
+
+    public interface EventCallback {
+        void onMdxEvent(String eventName);
+    }
+
+    // Ring-buffer & chunk constants (native 44.1 kHz, exact parity with sing-for-android)
+    public static final int CHUNK_SAMPLES = MdxStftEngine.TOTAL_SAMPLES;        // 261,120 (~5.921 s)
+    public static final int CROSSFADE_SAMPLES = 44100;                          // 44,100  (~1.000 s)
+    public static final int HOP_SAMPLES = CHUNK_SAMPLES - CROSSFADE_SAMPLES;    // 217,020 (~4.921 s)
+    private static final float HOP_DURATION_MS = (HOP_SAMPLES * 1000.0f) / MdxStftEngine.SAMPLE_RATE;
+    private static final int RING_SIZE = 1 << 20;                               // 1,048,576 (~23.77 s)
+    private static final int RING_MASK = RING_SIZE - 1;
+    private static final int MAX_BUFFER_AHEAD = CHUNK_SAMPLES + HOP_SAMPLES;    // 478,140 (~10.84 s)
+    private static final long STARVE_HOLD_MS = 280L;
+
+    // Matches Qualcomm Snapdragon SoCs with Hexagon Tensor Processor (HTP):
+    // SM8350..SM8975 (888, 8 Gen 1/2/3, 8 Elite), SM7325..SM7675, SM6450..SM6475, QCS/QCM 6/8xxx
+    private static final Pattern HTP_SOC_PATTERN = Pattern.compile(
+        "\\b(?:S[MC]8[3-9]\\d{2}|SM7[3-9]\\d{2}|SM6[4-9]\\d{2}|SC8[3-9]\\d{2}|QC[SM][68]\\d{3})",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private final Context appContext;
+    private final EventCallback callback;
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final Object sessionLock = new Object();
+
+    // Hardware capability (checked once)
+    private final boolean qnnHtpSupported;
+    private final String detectedSoc;
+
+    // Model & session state
+    private volatile ModelProfile activeProfile = ModelProfile.KARA_2;
+    private volatile boolean modelReady = false;
+    private volatile boolean downloading = false;
+    private volatile int downloadProgress = 0;
+    private volatile boolean compiling = false;
+    private volatile boolean sessionReady = false;
+    private volatile boolean unavailable = false;
+    private volatile boolean tooSlow = false;
+    private volatile String activeProvider = "none";
+    private volatile String lastError = "";
+
+    // Telemetry
+    private volatile float lastChunkMs = 0f;
+    private volatile float lastStftMs = 0f;
+    private volatile float lastNpuMs = 0f;
+    private volatile float lastIstftMs = 0f;
+    private volatile float smoothedRtf = 0f;
+    private volatile int chunksProcessed = 0;
+    private int slowChunkStreak = 0;
+
+    // ONNX Runtime state (guarded by sessionLock)
+    private OrtEnvironment ortEnv = null;
+    private OrtSession ortSession = null;
+    private String inputName = "input";
+    private FloatBuffer directInputBuf = null;
+    private OnnxTensor reusableInputTensor = null;
+    private MdxStftEngine stftEngine = null;
+
+    // Ring buffers & synchronization (native 44.1 kHz stereo interleaved)
+    private final ReentrantLock ringLock = new ReentrantLock();
+    private final Condition workCond = ringLock.newCondition();
+    private final Condition readyCond = ringLock.newCondition();
+    private final AtomicLong seekGeneration = new AtomicLong(0L);
+    private volatile boolean active = false;
+    private volatile boolean workerRunning = false;
+    private Thread workerThread = null;
+
+    private float[] inRing = null;
+    private float[] stemRing = null;
+    private long inWriteFrames = 0L;
+    private long inProcessedFrames = 0L;
+    private long stemWriteFrames = 0L;
+    private long stemReadFrames = 0L;
+    private long starveSinceMs = 0L;
+    private boolean primed = false;
+
+    // Worker scratch buffers (allocated lazily when session becomes ready to save RAM on non-NPU phones)
+    private float[] chunkInPcm = null;
+    private float[] chunkStftTensor = null;
+    private float[] chunkStemTensor = null;
+    private float[] chunkStemPcm = null;
+
+    // Audio thread output scratch & gain smoothing
+    private float currentVocalLevel = 0.15f;
+    private byte[] returnScratch = new byte[16384];
+
+    public MdxNetVocalEngine(Context context, EventCallback callback) {
+        this.appContext = context.getApplicationContext();
+        this.callback = callback;
+        this.detectedSoc = detectSocString();
+        this.qnnHtpSupported = detectQnnHtpSupport(this.appContext, this.detectedSoc);
+        File f = getModelFile(activeProfile);
+        this.modelReady = f.exists() && f.length() >= activeProfile.minBytes;
+        Log.i(TAG, "MdxNetVocalEngine init: soc=" + detectedSoc + ", qnnHtpSupported=" + qnnHtpSupported
+            + ", model=" + activeProfile.id + ", modelReady=" + modelReady);
+    }
+
+    public boolean isHardwareSupported() {
+        return qnnHtpSupported && !unavailable && !tooSlow;
+    }
+
+    public boolean isReadyToProcess() {
+        return qnnHtpSupported && sessionReady && !unavailable && !tooSlow;
+    }
+
+    public boolean isModelReady() {
+        return modelReady;
+    }
+
+    public boolean isDownloading() {
+        return downloading;
+    }
+
+    public int getDownloadProgress() {
+        return downloadProgress;
+    }
+
+    public boolean isCompiling() {
+        return compiling;
+    }
+
+    public String getActiveModelId() {
+        return activeProfile.id;
+    }
+
+    public String getActiveProvider() {
+        return activeProvider;
+    }
+
+    public String getDetectedSoc() {
+        return detectedSoc;
+    }
+
+    public String getLastError() {
+        return lastError;
+    }
+
+    public float getSmoothedRtf() {
+        return smoothedRtf;
+    }
+
+    public float getLastChunkMs() {
+        return lastChunkMs;
+    }
+
+    public float getLastNpuMs() {
+        return lastNpuMs;
+    }
+
+    public float getLastStftMs() {
+        return lastStftMs;
+    }
+
+    public float getLastIstftMs() {
+        return lastIstftMs;
+    }
+
+    public File getModelFile(ModelProfile profile) {
+        File dir = new File(appContext.getFilesDir(), "models");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, profile.fileName);
+    }
+
+    private File getContextCacheFile(ModelProfile profile) {
+        File dir = new File(appContext.getFilesDir(), "models");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, profile.id + "_qnn_htp_v1.ctx.onnx");
+    }
+
+    public void setModelProfile(ModelProfile profile) {
+        if (profile == null || profile == this.activeProfile) return;
+        this.activeProfile = profile;
+        this.unavailable = false;
+        this.tooSlow = false;
+        this.slowChunkStreak = 0;
+        File f = getModelFile(profile);
+        this.modelReady = f.exists() && f.length() >= profile.minBytes;
+        ioExecutor.execute(() -> {
+            closeSession();
+            if (active && qnnHtpSupported) {
+                prepareAsync();
+            }
+        });
+    }
+
+    public void setActive(boolean enable, float vocalLevel) {
+        this.currentVocalLevel = Math.max(0f, Math.min(1f, vocalLevel));
+        if (enable) {
+            boolean wasActive = this.active;
+            this.active = true;
+            if (!wasActive) {
+                this.tooSlow = false;
+                this.slowChunkStreak = 0;
+                resetRing();
+                if (qnnHtpSupported && !unavailable) {
+                    prepareAsync();
+                }
+            }
+        } else {
+            this.active = false;
+            resetRing();
+        }
+    }
+
+    public void reset() {
+        resetRing();
+    }
+
+    private void resetRing() {
+        seekGeneration.incrementAndGet();
+        ringLock.lock();
+        try {
+            inWriteFrames = 0L;
+            inProcessedFrames = 0L;
+            stemWriteFrames = 0L;
+            stemReadFrames = 0L;
+            starveSinceMs = 0L;
+            primed = false;
+            workCond.signalAll();
+            readyCond.signalAll();
+        } finally {
+            ringLock.unlock();
+        }
+    }
+
+    public void prepareAsync() {
+        if (!qnnHtpSupported || unavailable) return;
+        File f = getModelFile(activeProfile);
+        if (f.exists() && f.length() >= activeProfile.minBytes) {
+            modelReady = true;
+            ioExecutor.execute(this::ensureSessionLoaded);
+        } else if (!downloading) {
+            downloadModelAsync();
+        }
+    }
+
+    public void downloadModelAsync() {
+        if (downloading) return;
+        final ModelProfile profile = this.activeProfile;
+        downloading = true;
+        downloadProgress = 0;
+        lastError = "";
+        notifyEvent("mdx_download_start");
+
+        ioExecutor.execute(() -> {
+            File target = getModelFile(profile);
+            File tmp = new File(target.getParentFile(), profile.fileName + ".part");
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(profile.downloadUrl);
+                int redirects = 0;
+                while (redirects < 6) {
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent", "SpotiEcho-Android/1.3");
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) {
+                            throw new IllegalStateException("Redirect without Location");
+                        }
+                        url = new URL(url, loc);
+                        redirects++;
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new IllegalStateException("HTTP " + code);
+                    }
+                    break;
+                }
+                if (conn == null) throw new IllegalStateException("Connection failed");
+
+                long total = conn.getContentLengthLong();
+                long downloaded = 0L;
+                int lastPct = -1;
+                byte[] buf = new byte[32768];
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(tmp)) {
+                    int r;
+                    while ((r = is.read(buf)) != -1) {
+                        fos.write(buf, 0, r);
+                        downloaded += r;
+                        if (total > 0) {
+                            int pct = (int) Math.min(99L, (downloaded * 100L) / total);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                downloadProgress = pct;
+                                notifyEvent("download_progress");
+                            }
+                        }
+                    }
+                    fos.flush();
+                }
+
+                if (downloaded < profile.minBytes) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    throw new IllegalStateException("Incomplete MDX model (" + downloaded + " bytes)");
+                }
+                if (target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
+                if (!tmp.renameTo(target)) {
+                    throw new IllegalStateException("Failed to finalize MDX model file");
+                }
+                modelReady = true;
+                downloadProgress = 100;
+                downloading = false;
+                lastError = "";
+                Log.i(TAG, "MDX-Net model downloaded: " + profile.fileName + " (" + downloaded + " bytes)");
+                notifyEvent("mdx_model_ready");
+                if (active) {
+                    ensureSessionLoaded();
+                }
+            } catch (Throwable t) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                downloading = false;
+                lastError = "mdx_dl:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                Log.w(TAG, "MDX model download failed: " + lastError);
+                notifyEvent("mdx_download_error");
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    public boolean deleteModels() {
+        closeSession();
+        boolean ok = false;
+        for (ModelProfile p : ModelProfile.values()) {
+            File f = getModelFile(p);
+            File ctx = getContextCacheFile(p);
+            if (f.exists() && f.delete()) ok = true;
+            if (ctx.exists()) //noinspection ResultOfMethodCallIgnored
+                ctx.delete();
+        }
+        modelReady = false;
+        downloadProgress = 0;
+        return ok;
+    }
+
+    private void ensureSessionLoaded() {
+        synchronized (sessionLock) {
+            if (ortSession != null && sessionReady) return;
+            if (!qnnHtpSupported) {
+                unavailable = true;
+                return;
+            }
+            final ModelProfile profile = this.activeProfile;
+            File modelFile = getModelFile(profile);
+            if (!modelFile.exists() || modelFile.length() < profile.minBytes) {
+                modelReady = false;
+                return;
+            }
+
+            String nativeLibDir = appContext.getApplicationInfo().nativeLibraryDir;
+            if (nativeLibDir == null || nativeLibDir.isEmpty()) {
+                lastError = "no_native_lib_dir";
+                unavailable = true;
+                notifyEvent("mdx_unavailable");
+                return;
+            }
+
+            compiling = true;
+            notifyEvent("mdx_qnn_compiling");
+
+            try {
+                // Set FastRPC DSP search paths BEFORE loading QNN so libQnnHtp.so finds libQnnHtpV*Skel.so
+                setupFastRpcEnv(nativeLibDir);
+
+                if (ortEnv == null) {
+                    ortEnv = OrtEnvironment.getEnvironment();
+                }
+
+                OrtSession session = null;
+                String provider = "none";
+                String htpPath = new File(nativeLibDir, "libQnnHtp.so").getAbsolutePath();
+                String gpuPath = new File(nativeLibDir, "libQnnGpu.so").getAbsolutePath();
+                File ctxFile = getContextCacheFile(profile);
+
+                // Attempt 1: Load cached compiled QNN HTP context binary (fast ~200ms startup!)
+                if (ctxFile.exists() && ctxFile.length() > 1_000_000L && new File(htpPath).exists()) {
+                    try {
+                        session = createQnnSession(ortEnv, ctxFile.getAbsolutePath(), htpPath, true, null, true);
+                        provider = "qnn_htp_cached";
+                        Log.i(TAG, "Loaded cached QNN HTP context for " + profile.id);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Cached QNN HTP context invalid, recompiling: " + t.getMessage());
+                        //noinspection ResultOfMethodCallIgnored
+                        ctxFile.delete();
+                    }
+                }
+
+                // Attempt 2: Compile fresh QNN HTP session (strict NPU, no CPU fallback) + save context cache
+                if (session == null && new File(htpPath).exists()) {
+                    File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
+                    if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
+                        tmpCtx.delete();
+                    try {
+                        long t0 = SystemClock.elapsedRealtime();
+                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, false, tmpCtx.getAbsolutePath(), false);
+                        if (tmpCtx.exists() && tmpCtx.length() > 1_000_000L) {
+                            if (ctxFile.exists()) //noinspection ResultOfMethodCallIgnored
+                                ctxFile.delete();
+                            //noinspection ResultOfMethodCallIgnored
+                            tmpCtx.renameTo(ctxFile);
+                        }
+                        provider = "qnn_htp_strict";
+                        Log.i(TAG, "Compiled strict QNN HTP session for " + profile.id
+                            + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                    } catch (Throwable t) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmpCtx.delete();
+                        Log.w(TAG, "Strict QNN HTP failed (" + t.getMessage() + "), trying partitioned HTP+CPU I/O...");
+                    }
+                }
+
+                // Attempt 3: Partitioned QNN HTP (allows CPU Q/DQ boundary ops, heavy Conv/UNet on HTP NPU)
+                if (session == null && new File(htpPath).exists()) {
+                    File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
+                    if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
+                        tmpCtx.delete();
+                    try {
+                        long t0 = SystemClock.elapsedRealtime();
+                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, tmpCtx.getAbsolutePath(), false);
+                        if (tmpCtx.exists() && tmpCtx.length() > 1_000_000L) {
+                            if (ctxFile.exists()) //noinspection ResultOfMethodCallIgnored
+                                ctxFile.delete();
+                            //noinspection ResultOfMethodCallIgnored
+                            tmpCtx.renameTo(ctxFile);
+                        }
+                        provider = "qnn_htp_mixed";
+                        Log.i(TAG, "Compiled partitioned QNN HTP session for " + profile.id
+                            + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                    } catch (Throwable t) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmpCtx.delete();
+                        Log.w(TAG, "Partitioned QNN HTP failed (" + t.getMessage() + "), trying QNN Adreno GPU...");
+                    }
+                }
+
+                // Attempt 4: QNN Adreno GPU backend (libQnnGpu.so)
+                if (session == null && new File(gpuPath).exists()) {
+                    try {
+                        long t0 = SystemClock.elapsedRealtime();
+                        session = createQnnGpuSession(ortEnv, modelFile.getAbsolutePath(), gpuPath);
+                        provider = "qnn_gpu";
+                        Log.i(TAG, "Initialized QNN Adreno GPU session for " + profile.id
+                            + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
+                    } catch (Throwable t) {
+                        Log.w(TAG, "QNN GPU failed: " + t.getMessage());
+                        lastError = "qnn_fail:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    }
+                }
+
+                if (session == null) {
+                    if (lastError.isEmpty()) lastError = "qnn_no_backend";
+                    unavailable = true;
+                    compiling = false;
+                    notifyEvent("mdx_unavailable");
+                    return;
+                }
+
+                // Allocate ring & STFT buffers lazily once NPU session succeeds
+                allocatePipelineBuffersLocked(profile);
+
+                inputName = session.getInputNames().iterator().next();
+                directInputBuf = ByteBuffer.allocateDirect(MdxStftEngine.TENSOR_FLOATS * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+                long[] shape = new long[]{1L, 4L, MdxStftEngine.NUM_BINS, MdxStftEngine.N_FRAMES};
+                reusableInputTensor = OnnxTensor.createTensor(ortEnv, directInputBuf, shape);
+
+                ortSession = session;
+                activeProvider = provider;
+                sessionReady = true;
+                compiling = false;
+                lastError = "";
+                chunksProcessed = 0;
+                slowChunkStreak = 0;
+
+                startWorkerIfNeededLocked();
+                resetRing();
+                Log.i(TAG, "MDX-Net NPU engine READY: model=" + profile.id + ", provider=" + provider);
+                notifyEvent("mdx_loaded");
+            } catch (Throwable t) {
+                lastError = "mdx_init:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                Log.w(TAG, "Failed to initialize MDX-Net QNN session: " + lastError);
+                closeSessionLocked();
+                compiling = false;
+                unavailable = true;
+                notifyEvent("mdx_unavailable");
+            }
+        }
+    }
+
+    private OrtSession createQnnSession(
+        OrtEnvironment env,
+        String modelPath,
+        String htpBackendPath,
+        boolean allowCpuFallback,
+        String contextOutputPath,
+        boolean isContextModel
+    ) throws Exception {
+        OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
+        try {
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            opts.setIntraOpNumThreads(2);
+            opts.setInterOpNumThreads(1);
+            if (!allowCpuFallback) {
+                opts.addConfigEntry("session.disable_cpu_ep_fallback", "1");
+            }
+            if (contextOutputPath != null && !isContextModel) {
+                opts.addConfigEntry("ep.context_enable", "1");
+                opts.addConfigEntry("ep.context_embed_mode", "1");
+                opts.addConfigEntry("ep.context_file_path", contextOutputPath);
+            }
+            try {
+                opts.setSymbolicDimensionValue("batch_size", 1L);
+                opts.setSymbolicDimensionValue("batch", 1L);
+            } catch (Throwable ignored) { }
+
+            Map<String, String> qnnOpts = new HashMap<>();
+            qnnOpts.put("backend_path", htpBackendPath);
+            qnnOpts.put("htp_performance_mode", "burst");
+            qnnOpts.put("htp_graph_finalization_optimization_mode", "2");
+            opts.addQnn(qnnOpts);
+            return env.createSession(modelPath, opts);
+        } finally {
+            try { opts.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private OrtSession createQnnGpuSession(
+        OrtEnvironment env,
+        String modelPath,
+        String gpuBackendPath
+    ) throws Exception {
+        OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
+        try {
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            opts.setIntraOpNumThreads(2);
+            opts.setInterOpNumThreads(1);
+            try {
+                opts.setSymbolicDimensionValue("batch_size", 1L);
+                opts.setSymbolicDimensionValue("batch", 1L);
+            } catch (Throwable ignored) { }
+
+            Map<String, String> qnnOpts = new HashMap<>();
+            qnnOpts.put("backend_path", gpuBackendPath);
+            opts.addQnn(qnnOpts);
+            return env.createSession(modelPath, opts);
+        } finally {
+            try { opts.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private void allocatePipelineBuffersLocked(ModelProfile profile) {
+        if (stftEngine == null) {
+            stftEngine = new MdxStftEngine(profile.fftSize, profile.compensation, profile.isInstrumental);
+        } else {
+            stftEngine.configure(profile.fftSize, profile.compensation, profile.isInstrumental);
+        }
+        if (inRing == null) inRing = new float[RING_SIZE * 2];
+        if (stemRing == null) stemRing = new float[RING_SIZE * 2];
+        if (chunkInPcm == null) chunkInPcm = new float[CHUNK_SAMPLES * 2];
+        if (chunkStftTensor == null) chunkStftTensor = new float[MdxStftEngine.TENSOR_FLOATS];
+        if (chunkStemTensor == null) chunkStemTensor = new float[MdxStftEngine.TENSOR_FLOATS];
+        if (chunkStemPcm == null) chunkStemPcm = new float[CHUNK_SAMPLES * 2];
+    }
+
+    private void startWorkerIfNeededLocked() {
+        if (workerRunning && workerThread != null && workerThread.isAlive()) return;
+        workerRunning = true;
+        workerThread = new Thread(this::workerLoop, "spotiecho-mdx-npu");
+        workerThread.setDaemon(true);
+        workerThread.start();
+    }
+
+    private void workerLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (Throwable ignored) { }
+
+        while (workerRunning) {
+            long myGen;
+            long startFrame;
+
+            ringLock.lock();
+            try {
+                while (workerRunning && (!active || !sessionReady || (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES)) {
+                    try {
+                        workCond.await(150L, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+                if (!workerRunning || !active || !sessionReady) continue;
+
+                myGen = seekGeneration.get();
+                startFrame = inProcessedFrames;
+                // Copy CHUNK_SAMPLES stereo floats from circular inRing
+                for (int i = 0; i < CHUNK_SAMPLES; i++) {
+                    int idx = (int) (((startFrame + i) & RING_MASK) * 2L);
+                    chunkInPcm[i * 2] = inRing[idx];
+                    chunkInPcm[i * 2 + 1] = inRing[idx + 1];
+                }
+                inProcessedFrames = startFrame + HOP_SAMPLES;
+            } finally {
+                ringLock.unlock();
+            }
+
+            if (!workerRunning || !active || myGen != seekGeneration.get()) continue;
+
+            boolean chunkOk = false;
+            long t0 = SystemClock.elapsedRealtimeNanos();
+            long tStft = t0;
+            long tNpu = t0;
+            long tEnd = t0;
+
+            synchronized (sessionLock) {
+                if (ortSession != null && reusableInputTensor != null && stftEngine != null
+                    && myGen == seekGeneration.get()) {
+                    try {
+                        stftEngine.forward(chunkInPcm, chunkStftTensor);
+                        tStft = SystemClock.elapsedRealtimeNanos();
+
+                        if (myGen == seekGeneration.get()) {
+                            directInputBuf.clear();
+                            directInputBuf.put(chunkStftTensor, 0, MdxStftEngine.TENSOR_FLOATS);
+                            directInputBuf.rewind();
+
+                            try (OrtSession.Result res = ortSession.run(Collections.singletonMap(inputName, reusableInputTensor))) {
+                                OnnxTensor outTensor = (OnnxTensor) res.get(0);
+                                FloatBuffer fb = outTensor.getFloatBuffer();
+                                fb.rewind();
+                                fb.get(chunkStemTensor, 0, MdxStftEngine.TENSOR_FLOATS);
+                            }
+                            tNpu = SystemClock.elapsedRealtimeNanos();
+
+                            if (myGen == seekGeneration.get()) {
+                                stftEngine.inverse(chunkStemTensor, chunkStemPcm);
+                                tEnd = SystemClock.elapsedRealtimeNanos();
+                                chunkOk = true;
+                            }
+                        }
+                    } catch (Throwable t) {
+                        lastError = "mdx_run:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                        Log.w(TAG, "MDX-Net chunk inference failed: " + lastError);
+                        unavailable = true;
+                        sessionReady = false;
+                        notifyEvent("mdx_fallback_error");
+                    }
+                }
+            }
+
+            if (!chunkOk) continue;
+
+            float stftMs = (tStft - t0) / 1_000_000.0f;
+            float npuMs = (tNpu - tStft) / 1_000_000.0f;
+            float istftMs = (tEnd - tNpu) / 1_000_000.0f;
+            float totalMs = (tEnd - t0) / 1_000_000.0f;
+            lastStftMs = stftMs;
+            lastNpuMs = npuMs;
+            lastIstftMs = istftMs;
+            lastChunkMs = totalMs;
+            if (totalMs > 1.0f) {
+                float rtf = HOP_DURATION_MS / totalMs;
+                smoothedRtf = smoothedRtf <= 0f ? rtf : (smoothedRtf * 0.70f + rtf * 0.30f);
+            }
+            chunksProcessed++;
+
+            if (chunksProcessed == 1 || chunksProcessed % 6 == 0) {
+                Log.i(TAG, String.format(Locale.US,
+                    "MDX chunk #%d [%s/%s]: total=%.0fms (stft=%.0f, npu=%.0f, istft=%.0f) RTF=%.2fx",
+                    chunksProcessed, activeProfile.id, activeProvider, totalMs, stftMs, npuMs, istftMs, smoothedRtf));
+                notifyEvent("mdx_perf");
+            }
+
+            // Guard against silent CPU fallback (after chunk 1 warmup)
+            if (chunksProcessed > 1) {
+                if (totalMs > HOP_DURATION_MS * 0.94f) {
+                    slowChunkStreak++;
+                    if (slowChunkStreak >= 2) {
+                        tooSlow = true;
+                        Log.w(TAG, String.format(Locale.US,
+                            "MDX-Net too slow (%.0fms / %.0fms hop, RTF=%.2fx); falling back to Band-SCNet",
+                            totalMs, HOP_DURATION_MS, smoothedRtf));
+                        notifyEvent("mdx_fallback_slow");
+                    }
+                } else {
+                    slowChunkStreak = 0;
+                }
+            }
+
+            // Commit separated stem into stemRing with exact 1.0s linear crossfade overlap-add
+            ringLock.lock();
+            try {
+                if (!workerRunning || !active || myGen != seekGeneration.get()) continue;
+                writeStemWithOverlapAddLocked(chunkStemPcm, startFrame);
+                readyCond.signalAll();
+            } finally {
+                ringLock.unlock();
+            }
+        }
+    }
+
+    private void writeStemWithOverlapAddLocked(float[] stemPcm, long chunkStartFrame) {
+        if (stemWriteFrames == 0L) {
+            for (int i = 0; i < CHUNK_SAMPLES; i++) {
+                int idx = (int) (((chunkStartFrame + i) & RING_MASK) * 2L);
+                float sL = stemPcm[i * 2];
+                float sR = stemPcm[i * 2 + 1];
+                stemRing[idx] = Float.isFinite(sL) ? sL : 0f;
+                stemRing[idx + 1] = Float.isFinite(sR) ? sR : 0f;
+            }
+            stemWriteFrames = chunkStartFrame + CHUNK_SAMPLES;
+        } else {
+            final float invFade = 1.0f / (float) CROSSFADE_SAMPLES;
+            for (int i = 0; i < CROSSFADE_SAMPLES; i++) {
+                int idx = (int) (((chunkStartFrame + i) & RING_MASK) * 2L);
+                float ramp = i * invFade;
+                float invRamp = 1.0f - ramp;
+                float cL = stemPcm[i * 2];
+                float cR = stemPcm[i * 2 + 1];
+                if (!Float.isFinite(cL)) cL = 0f;
+                if (!Float.isFinite(cR)) cR = 0f;
+                stemRing[idx] = invRamp * stemRing[idx] + ramp * cL;
+                stemRing[idx + 1] = invRamp * stemRing[idx + 1] + ramp * cR;
+            }
+            for (int i = CROSSFADE_SAMPLES; i < CHUNK_SAMPLES; i++) {
+                int idx = (int) (((chunkStartFrame + i) & RING_MASK) * 2L);
+                float sL = stemPcm[i * 2];
+                float sR = stemPcm[i * 2 + 1];
+                stemRing[idx] = Float.isFinite(sL) ? sL : 0f;
+                stemRing[idx + 1] = Float.isFinite(sR) ? sR : 0f;
+            }
+            stemWriteFrames = chunkStartFrame + CHUNK_SAMPLES;
+        }
+    }
+
+    /**
+     * Called on PcmPump audio thread with native 44.1 kHz S16LE stereo PCM.
+     * Pushes incoming frames into inRing and returns sample-exact phase-aligned blended PCM.
+     * During initial ~0.6s chunk-0 priming, returns outLen[0]=0 so librespot fills the first
+     * 5.92s window at decode speed (~20x) without advancing AudioTrack/lyrics clock.
+     */
+    public byte[] processPcmS16LE(byte[] input, int alignedBytes, int[] outLen, float targetVocalLevel) {
+        if (!active || !sessionReady || inRing == null || stemRing == null || alignedBytes <= 0) {
+            outLen[0] = alignedBytes;
+            return input;
+        }
+
+        final int inFrames = alignedBytes / 4;
+        final boolean isInst = activeProfile.isInstrumental;
+        final float tgt = Math.max(0f, Math.min(1f, targetVocalLevel));
+
+        int framesToEmit = 0;
+        int blendedFrames = 0;
+        long readStart = 0L;
+
+        ringLock.lock();
+        try {
+            // 1. Push incoming 44.1 kHz stereo frames into inRing
+            for (int i = 0; i < inFrames; i++) {
+                int bi = i * 4;
+                float l = ((short) ((input[bi] & 0xFF) | (input[bi + 1] << 8))) * (1.0f / 32768.0f);
+                float r = ((short) ((input[bi + 2] & 0xFF) | (input[bi + 3] << 8))) * (1.0f / 32768.0f);
+                int idx = (int) ((inWriteFrames & RING_MASK) * 2L);
+                inRing[idx] = l;
+                inRing[idx + 1] = r;
+                inWriteFrames++;
+            }
+
+            if ((inWriteFrames - inProcessedFrames) >= CHUNK_SAMPLES) {
+                workCond.signalAll();
+            }
+
+            // 2. Priming wait: while chunk 0 is processing, let librespot fill up to MAX_BUFFER_AHEAD (~10.8s),
+            //    then wait cleanly on readyCond (never overflowing the 23.7s inRing!).
+            if (!primed) {
+                if (stemWriteFrames == 0L) {
+                    if ((inWriteFrames - stemReadFrames) < MAX_BUFFER_AHEAD) {
+                        outLen[0] = 0;
+                        return returnScratch;
+                    }
+                    long waitDeadline = SystemClock.elapsedRealtime() + 4500L;
+                    while (active && sessionReady && stemWriteFrames == 0L && !tooSlow && !unavailable) {
+                        long rem = waitDeadline - SystemClock.elapsedRealtime();
+                        if (rem <= 0L) break;
+                        try {
+                            readyCond.await(Math.min(40L, rem), TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    if (stemWriteFrames == 0L) {
+                        // Timed out priming -> emit raw audio so playback never deadlocks
+                        outLen[0] = 0;
+                        return returnScratch;
+                    }
+                }
+                primed = true;
+            }
+
+            // 3. Emit exact same frame count as incoming chunk so lookahead cushion stays constant (~6-10s)
+            long availIn = inWriteFrames - stemReadFrames;
+            long availStem = stemWriteFrames - stemReadFrames;
+            framesToEmit = (int) Math.min(inFrames, Math.max(0L, availIn));
+            blendedFrames = (int) Math.min(framesToEmit, Math.max(0L, availStem));
+
+            if (blendedFrames < framesToEmit) {
+                long now = SystemClock.elapsedRealtime();
+                if (starveSinceMs == 0L) starveSinceMs = now;
+                if ((now - starveSinceMs) < STARVE_HOLD_MS && (inWriteFrames - stemReadFrames) < MAX_BUFFER_AHEAD) {
+                    // Hold briefly so NPU finishes current chunk instead of pumping raw audio
+                    outLen[0] = 0;
+                    return returnScratch;
+                }
+            } else {
+                starveSinceMs = 0L;
+            }
+
+            readStart = stemReadFrames;
+            int neededBytes = framesToEmit * 4;
+            if (returnScratch.length < neededBytes) {
+                returnScratch = new byte[neededBytes];
+            }
+
+            float cur = currentVocalLevel;
+            final float alpha = 0.0025f;
+
+            for (int i = 0; i < blendedFrames; i++) {
+                cur += (tgt - cur) * alpha;
+                int idx = (int) (((readStart + i) & RING_MASK) * 2L);
+                float inL = inRing[idx];
+                float inR = inRing[idx + 1];
+                float stL = stemRing[idx];
+                float stR = stemRing[idx + 1];
+                float outL, outR;
+                if (isInst) {
+                    // Instrumental model (UVR_MDXNET_KARA_2): 0% = pure karaoke instrumental, 100% = exact original
+                    outL = stL + cur * (inL - stL);
+                    outR = stR + cur * (inR - stR);
+                } else {
+                    // Vocal model (UVR_MDXNET_1_9703): subtract attenuated vocals from exact original
+                    float atten = 1.0f - cur;
+                    outL = inL - atten * stL;
+                    outR = inR - atten * stR;
+                }
+                short sL = floatToS16(softClip(outL));
+                short sR = floatToS16(softClip(outR));
+                int bi = i * 4;
+                returnScratch[bi] = (byte) (sL & 0xFF);
+                returnScratch[bi + 1] = (byte) ((sL >> 8) & 0xFF);
+                returnScratch[bi + 2] = (byte) (sR & 0xFF);
+                returnScratch[bi + 3] = (byte) ((sR >> 8) & 0xFF);
+            }
+
+            // Underrun tail fallback (smooth ramp to raw audio)
+            if (blendedFrames < framesToEmit) {
+                int missing = framesToEmit - blendedFrames;
+                float invMissing = 1.0f / (float) missing;
+                for (int i = blendedFrames; i < framesToEmit; i++) {
+                    int idx = (int) (((readStart + i) & RING_MASK) * 2L);
+                    float ramp = (i - blendedFrames) * invMissing;
+                    float inL = inRing[idx];
+                    float inR = inRing[idx + 1];
+                    short sL = floatToS16(softClip(inL * (0.5f + 0.5f * ramp)));
+                    short sR = floatToS16(softClip(inR * (0.5f + 0.5f * ramp)));
+                    int bi = i * 4;
+                    returnScratch[bi] = (byte) (sL & 0xFF);
+                    returnScratch[bi + 1] = (byte) ((sL >> 8) & 0xFF);
+                    returnScratch[bi + 2] = (byte) (sR & 0xFF);
+                    returnScratch[bi + 3] = (byte) ((sR >> 8) & 0xFF);
+                }
+            }
+
+            currentVocalLevel = cur;
+            stemReadFrames += framesToEmit;
+            outLen[0] = framesToEmit * 4;
+            return returnScratch;
+        } finally {
+            ringLock.unlock();
+        }
+    }
+
+    public void closeSession() {
+        synchronized (sessionLock) {
+            closeSessionLocked();
+        }
+    }
+
+    private void closeSessionLocked() {
+        sessionReady = false;
+        workerRunning = false;
+        ringLock.lock();
+        try {
+            workCond.signalAll();
+            readyCond.signalAll();
+        } finally {
+            ringLock.unlock();
+        }
+        try { if (reusableInputTensor != null) reusableInputTensor.close(); } catch (Throwable ignored) { }
+        reusableInputTensor = null;
+        directInputBuf = null;
+        try { if (ortSession != null) ortSession.close(); } catch (Throwable ignored) { }
+        ortSession = null;
+        activeProvider = "none";
+    }
+
+    private static void setupFastRpcEnv(String nativeLibDir) {
+        String searchPath = nativeLibDir
+            + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp";
+        for (String envName : new String[]{"ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"}) {
+            try {
+                String existing = System.getenv(envName);
+                String merged = (existing != null && !existing.isEmpty() && !existing.contains(nativeLibDir))
+                    ? (nativeLibDir + ";" + existing)
+                    : searchPath;
+                Os.setenv(envName, merged, true);
+                Log.i(TAG, "Set " + envName + "=" + merged);
+            } catch (Throwable t) {
+                Log.w(TAG, "Failed to set " + envName + ": " + t.getMessage());
+            }
+        }
+    }
+
+    private static String detectSocString() {
+        StringBuilder sb = new StringBuilder();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (Build.SOC_MODEL != null && !Build.SOC_MODEL.isEmpty()) sb.append(Build.SOC_MODEL).append(' ');
+            if (Build.SOC_MANUFACTURER != null && !Build.SOC_MANUFACTURER.isEmpty()) sb.append(Build.SOC_MANUFACTURER).append(' ');
+        }
+        for (String prop : new String[]{"ro.soc.model", "ro.vendor.qti.soc_model", "ro.board.platform", "ro.hardware.chipname"}) {
+            String v = getSystemProperty(prop);
+            if (!v.isEmpty()) sb.append(v).append(' ');
+        }
+        if (Build.BOARD != null) sb.append(Build.BOARD).append(' ');
+        if (Build.HARDWARE != null) sb.append(Build.HARDWARE);
+        return sb.toString().trim();
+    }
+
+    private static boolean detectQnnHtpSupport(Context ctx, String socInfo) {
+        String nativeLibDir = ctx.getApplicationInfo().nativeLibraryDir;
+        if (nativeLibDir == null) return false;
+        boolean hasHtpLib = new File(nativeLibDir, "libQnnHtp.so").exists();
+        boolean hasGpuLib = new File(nativeLibDir, "libQnnGpu.so").exists();
+        if (!hasHtpLib && !hasGpuLib) return false;
+
+        String lower = socInfo.toLowerCase(Locale.US);
+        boolean isQcom = lower.contains("qcom") || lower.contains("qualcomm")
+            || lower.contains("qti") || HTP_SOC_PATTERN.matcher(socInfo).find()
+            || lower.contains("taro") || lower.contains("kalama") || lower.contains("pineapple")
+            || lower.contains("sun") || lower.contains("lahaina");
+        if (!isQcom) return false;
+        // Require either a known HTP part number (SM8350..SM8975, SM7325..SM7675, etc.) or known codename
+        return HTP_SOC_PATTERN.matcher(socInfo).find()
+            || lower.contains("taro")       // SM8450 Snapdragon 8 Gen 1 (Galaxy S22!)
+            || lower.contains("kalama")     // SM8550 Snapdragon 8 Gen 2
+            || lower.contains("pineapple")  // SM8650 Snapdragon 8 Gen 3
+            || lower.contains("sun")        // SM8750 Snapdragon 8 Elite
+            || lower.contains("lahaina");   // SM8350 Snapdragon 888
+    }
+
+    private static String getSystemProperty(String key) {
+        try {
+            Class<?> c = Class.forName("android.os.SystemProperties");
+            Object v = c.getMethod("get", String.class).invoke(null, key);
+            return v instanceof String ? ((String) v).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static float softClip(float x) {
+        if (x > 0.98f) return 0.98f + 0.02f * (float) Math.tanh((x - 0.98f) * 20.0);
+        if (x < -0.98f) return -0.98f + 0.02f * (float) Math.tanh((x + 0.98f) * 20.0);
+        return x;
+    }
+
+    private static short floatToS16(float x) {
+        int v = Math.round(x * 32767.0f);
+        if (v > 32767) v = 32767;
+        else if (v < -32768) v = -32768;
+        return (short) v;
+    }
+
+    private void notifyEvent(String eventName) {
+        if (callback != null) {
+            try {
+                callback.onMdxEvent(eventName);
+            } catch (Throwable ignored) { }
+        }
+    }
+}
