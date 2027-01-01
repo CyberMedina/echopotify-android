@@ -213,7 +213,9 @@ public class MobileLibrespotEngine {
             if (kl != null) {
                 kl.onKaraokeEvent(jsonPayload);
             }
-            recordDiag("INFO", "KARAOKE " + jsonPayload);
+            if (jsonPayload != null && !jsonPayload.contains("\"download_progress\"")) {
+                recordDiag("INFO", "KARAOKE " + jsonPayload);
+            }
         });
         registerNativeNetworkCallback();
     }
