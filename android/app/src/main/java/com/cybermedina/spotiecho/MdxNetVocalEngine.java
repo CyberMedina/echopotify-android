@@ -459,8 +459,9 @@ public final class MdxNetVocalEngine {
             notifyEvent("mdx_qnn_compiling");
 
             try {
-                // Set FastRPC DSP search paths BEFORE loading QNN so libQnnHtp.so finds libQnnHtpV*Skel.so
+                // 1. Set FastRPC DSP search paths & preload QNN vendor/stub libs BEFORE QNN init
                 setupFastRpcEnv(nativeLibDir);
+                preloadQnnHtpLibraries(nativeLibDir, detectedSoc);
 
                 if (ortEnv == null) {
                     ortEnv = OrtEnvironment.getEnvironment();
@@ -469,10 +470,14 @@ public final class MdxNetVocalEngine {
                 OrtSession session = null;
                 String provider = "none";
                 String htpPath = new File(nativeLibDir, "libQnnHtp.so").getAbsolutePath();
-                String gpuPath = new File(nativeLibDir, "libQnnGpu.so").getAbsolutePath();
                 File ctxFile = getContextCacheFile(profile);
+                StringBuilder htpErrors = new StringBuilder();
 
-                // Attempt 1: Load cached compiled QNN HTP context binary (fast ~200ms startup!)
+                if (!new File(htpPath).exists()) {
+                    htpErrors.append("missing_libQnnHtp;");
+                }
+
+                // Attempt 1: Load cached compiled QNN HTP context binary (~200ms startup)
                 if (ctxFile.exists() && ctxFile.length() > 1_000_000L && new File(htpPath).exists()) {
                     try {
                         session = createQnnSession(ortEnv, ctxFile.getAbsolutePath(), htpPath, true, null, true);
@@ -485,7 +490,7 @@ public final class MdxNetVocalEngine {
                     }
                 }
 
-                // Attempt 2: Compile fresh QNN HTP session (strict NPU, no CPU fallback) + save context cache
+                // Attempt 2: Compile fresh QNN HTP session (strict NPU, no CPU fallback) + context cache
                 if (session == null && new File(htpPath).exists()) {
                     File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
                     if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
@@ -505,11 +510,13 @@ public final class MdxNetVocalEngine {
                     } catch (Throwable t) {
                         //noinspection ResultOfMethodCallIgnored
                         tmpCtx.delete();
-                        Log.w(TAG, "Strict QNN HTP failed (" + t.getMessage() + "), trying partitioned HTP+CPU I/O...");
+                        String msg = shortErr(t);
+                        htpErrors.append("strict:").append(msg).append("; ");
+                        Log.w(TAG, "Strict QNN HTP failed: " + msg);
                     }
                 }
 
-                // Attempt 3: Partitioned QNN HTP (allows CPU Q/DQ boundary ops, heavy Conv/UNet on HTP NPU)
+                // Attempt 3: Partitioned QNN HTP (allows CPU Q/DQ boundary ops, heavy Conv/UNet on HTP NPU) + context cache
                 if (session == null && new File(htpPath).exists()) {
                     File tmpCtx = new File(ctxFile.getParentFile(), ctxFile.getName() + ".tmp");
                     if (tmpCtx.exists()) //noinspection ResultOfMethodCallIgnored
@@ -529,26 +536,29 @@ public final class MdxNetVocalEngine {
                     } catch (Throwable t) {
                         //noinspection ResultOfMethodCallIgnored
                         tmpCtx.delete();
-                        Log.w(TAG, "Partitioned QNN HTP failed (" + t.getMessage() + "), trying QNN Adreno GPU...");
+                        String msg = shortErr(t);
+                        htpErrors.append("mixed:").append(msg).append("; ");
+                        Log.w(TAG, "Partitioned QNN HTP failed: " + msg);
                     }
                 }
 
-                // Attempt 4: QNN Adreno GPU backend (libQnnGpu.so)
-                if (session == null && new File(gpuPath).exists()) {
+                // Attempt 4: Partitioned QNN HTP WITHOUT ep.context_enable (in case context serialization fails on ORT 1.21)
+                if (session == null && new File(htpPath).exists()) {
                     try {
                         long t0 = SystemClock.elapsedRealtime();
-                        session = createQnnGpuSession(ortEnv, modelFile.getAbsolutePath(), gpuPath);
-                        provider = "qnn_gpu";
-                        Log.i(TAG, "Initialized QNN Adreno GPU session for " + profile.id
+                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), htpPath, true, null, false);
+                        provider = "qnn_htp_nocache";
+                        Log.i(TAG, "Initialized QNN HTP (no-cache) session for " + profile.id
                             + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
                     } catch (Throwable t) {
-                        Log.w(TAG, "QNN GPU failed: " + t.getMessage());
-                        lastError = "qnn_fail:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                        String msg = shortErr(t);
+                        htpErrors.append("nocache:").append(msg);
+                        Log.w(TAG, "QNN HTP (no-cache) failed: " + msg);
                     }
                 }
 
                 if (session == null) {
-                    if (lastError.isEmpty()) lastError = "qnn_no_backend";
+                    lastError = htpErrors.length() > 0 ? htpErrors.toString() : "qnn_htp_unavailable";
                     unavailable = true;
                     compiling = false;
                     notifyEvent("mdx_unavailable");
@@ -577,12 +587,55 @@ public final class MdxNetVocalEngine {
                 Log.i(TAG, "MDX-Net NPU engine READY: model=" + profile.id + ", provider=" + provider);
                 notifyEvent("mdx_loaded");
             } catch (Throwable t) {
-                lastError = "mdx_init:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                lastError = "mdx_init:" + shortErr(t);
                 Log.w(TAG, "Failed to initialize MDX-Net QNN session: " + lastError);
                 closeSessionLocked();
                 compiling = false;
                 unavailable = true;
                 notifyEvent("mdx_unavailable");
+            }
+        }
+    }
+
+    private static String shortErr(Throwable t) {
+        if (t == null) return "unknown";
+        String m = t.getMessage();
+        if (m == null || m.isEmpty()) return t.getClass().getSimpleName();
+        m = m.replace('\n', ' ').replace('\r', ' ').trim();
+        return m.length() > 140 ? m.substring(0, 140) : m;
+    }
+
+    private static void preloadQnnHtpLibraries(String nativeLibDir, String socInfo) {
+        // Preload FastRPC client & QNN HTP core libraries in dependency order before ORT dlopens libQnnHtp.so
+        try { System.loadLibrary("cdsprpc"); } catch (Throwable ignored) { }
+
+        String lower = socInfo == null ? "" : socInfo.toLowerCase(Locale.US);
+        String stubName = null;
+        if (lower.contains("sm8450") || lower.contains("sm8475") || lower.contains("taro")) {
+            stubName = "libQnnHtpV69Stub.so";
+        } else if (lower.contains("sm8550") || lower.contains("kalama")) {
+            stubName = "libQnnHtpV73Stub.so";
+        } else if (lower.contains("sm8650") || lower.contains("pineapple")) {
+            stubName = "libQnnHtpV75Stub.so";
+        } else if (lower.contains("sm8750") || lower.contains("sun")) {
+            stubName = "libQnnHtpV79Stub.so";
+        } else if (lower.contains("sm8350") || lower.contains("lahaina")) {
+            stubName = "libQnnHtpV68Stub.so";
+        }
+
+        String[] libs = stubName != null
+            ? new String[]{stubName, "libQnnSystem.so", "libQnnHtpPrepare.so", "libQnnHtp.so"}
+            : new String[]{"libQnnSystem.so", "libQnnHtpPrepare.so", "libQnnHtp.so"};
+
+        for (String name : libs) {
+            File f = new File(nativeLibDir, name);
+            if (f.exists() && f.length() > 0L) {
+                try {
+                    System.load(f.getAbsolutePath());
+                    Log.i(TAG, "Preloaded QNN lib: " + name);
+                } catch (Throwable t) {
+                    Log.w(TAG, "Preload failed for " + name + ": " + t.getMessage());
+                }
             }
         }
     }
@@ -616,31 +669,6 @@ public final class MdxNetVocalEngine {
             Map<String, String> qnnOpts = new HashMap<>();
             qnnOpts.put("backend_path", htpBackendPath);
             qnnOpts.put("htp_performance_mode", "burst");
-            qnnOpts.put("htp_graph_finalization_optimization_mode", "2");
-            opts.addQnn(qnnOpts);
-            return env.createSession(modelPath, opts);
-        } finally {
-            try { opts.close(); } catch (Throwable ignored) { }
-        }
-    }
-
-    private OrtSession createQnnGpuSession(
-        OrtEnvironment env,
-        String modelPath,
-        String gpuBackendPath
-    ) throws Exception {
-        OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-        try {
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-            opts.setIntraOpNumThreads(2);
-            opts.setInterOpNumThreads(1);
-            try {
-                opts.setSymbolicDimensionValue("batch_size", 1L);
-                opts.setSymbolicDimensionValue("batch", 1L);
-            } catch (Throwable ignored) { }
-
-            Map<String, String> qnnOpts = new HashMap<>();
-            qnnOpts.put("backend_path", gpuBackendPath);
             opts.addQnn(qnnOpts);
             return env.createSession(modelPath, opts);
         } finally {
@@ -770,8 +798,15 @@ public final class MdxNetVocalEngine {
                 notifyEvent("mdx_perf");
             }
 
-            // Guard against silent CPU fallback (after chunk 1 warmup)
-            if (chunksProcessed > 1) {
+            // Guard against silent CPU fallback: bail out immediately if chunk 1 is >6s,
+            // or if 2 consecutive chunks exceed 94% of the 4.92s hop budget.
+            if (totalMs > 6000.0f) {
+                tooSlow = true;
+                Log.w(TAG, String.format(Locale.US,
+                    "MDX-Net silent CPU fallback detected (%.0fms > 6000ms, RTF=%.2fx); switching to Band-SCNet",
+                    totalMs, smoothedRtf));
+                notifyEvent("mdx_fallback_slow");
+            } else if (chunksProcessed > 1) {
                 if (totalMs > HOP_DURATION_MS * 0.94f) {
                     slowChunkStreak++;
                     if (slowChunkStreak >= 2) {

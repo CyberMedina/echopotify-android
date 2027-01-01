@@ -317,7 +317,7 @@ public class MobileLibrespotEngine {
     void recordDiag(String level, String msg) {
         if (msg == null || msg.isEmpty()) return;
         if (msg.contains("skipping junk") || msg.contains("invalid mpeg audio header")) return;
-        String clean = msg.length() > 360 ? (msg.substring(0, 360) + "...") : msg;
+        String clean = msg.length() > 760 ? (msg.substring(0, 760) + "...") : msg;
         String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
             .format(new java.util.Date());
         String entry = ts + " [" + level + "] " + clean;
