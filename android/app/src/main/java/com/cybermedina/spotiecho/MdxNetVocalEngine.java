@@ -649,17 +649,56 @@ public final class MdxNetVocalEngine {
                 long[] shape = new long[]{1L, 4L, MdxStftEngine.NUM_BINS, MdxStftEngine.N_FRAMES};
                 reusableInputTensor = OnnxTensor.createTensor(ortEnv, directInputBuf, shape);
 
+                // Dry-run warmup & real-time speed gate on background thread BEFORE switching audio off Band-SCNet.
+                // This warms OpenCL/HTP pipelines AND catches silent CPU fallback (>4.6s) with zero audio interruption!
+                directInputBuf.clear();
+                java.util.Arrays.fill(chunkStftTensor, 0f);
+                directInputBuf.put(chunkStftTensor, 0, MdxStftEngine.TENSOR_FLOATS);
+                directInputBuf.rewind();
+                long tw0 = SystemClock.elapsedRealtimeNanos();
+                try (OrtSession.Result warmRes = session.run(Collections.singletonMap(inputName, reusableInputTensor))) {
+                    // Touch output tensor to ensure GPU/NPU command queue flushes completely
+                    OnnxTensor outT = (OnnxTensor) warmRes.get(0);
+                    FloatBuffer fb = outT.getFloatBuffer();
+                    if (fb != null && fb.remaining() > 0) {
+                        fb.get(0);
+                    }
+                }
+                float warmupMs = (SystemClock.elapsedRealtimeNanos() - tw0) / 1_000_000.0f;
+                lastNpuMs = warmupMs;
+                Log.i(TAG, String.format(Locale.US,
+                    "MDX-Net QNN warmup [%s/%s]: %.0fms (budget=%.0fms)",
+                    profile.id, provider, warmupMs, HOP_DURATION_MS));
+
+                if (warmupMs > 4600.0f) {
+                    try { reusableInputTensor.close(); } catch (Throwable ignored) { }
+                    reusableInputTensor = null;
+                    directInputBuf = null;
+                    try { session.close(); } catch (Throwable ignored) { }
+                    tooSlow = true;
+                    compiling = false;
+                    activeProvider = provider;
+                    lastError = String.format(Locale.US, "warmup_slow:%.0fms (%s)", warmupMs, provider);
+                    if (qnnErrors.length() > 0) {
+                        lastError += "; " + qnnErrors;
+                    }
+                    Log.w(TAG, "MDX-Net warmup exceeded real-time budget (" + lastError + "); staying on Band-SCNet");
+                    notifyEvent("mdx_fallback_slow");
+                    return;
+                }
+
                 ortSession = session;
                 activeProvider = provider;
                 sessionReady = true;
                 compiling = false;
-                lastError = "";
+                lastError = qnnErrors.length() > 0 ? ("ok_after:" + qnnErrors) : "";
                 chunksProcessed = 0;
                 slowChunkStreak = 0;
 
                 startWorkerIfNeededLocked();
                 resetRing();
-                Log.i(TAG, "MDX-Net QNN engine READY: model=" + profile.id + ", provider=" + provider);
+                Log.i(TAG, "MDX-Net QNN engine READY: model=" + profile.id + ", provider=" + provider
+                    + ", warmupMs=" + Math.round(warmupMs));
                 notifyEvent("mdx_loaded");
             } catch (Throwable t) {
                 lastError = "mdx_init:" + shortErr(t);
@@ -1024,7 +1063,7 @@ public final class MdxNetVocalEngine {
                         outLen[0] = 0;
                         return returnScratch;
                     }
-                    long waitDeadline = SystemClock.elapsedRealtime() + 4500L;
+                    long waitDeadline = SystemClock.elapsedRealtime() + 2800L;
                     while (active && sessionReady && stemWriteFrames == 0L && !tooSlow && !unavailable) {
                         long rem = waitDeadline - SystemClock.elapsedRealtime();
                         if (rem <= 0L) break;
@@ -1035,11 +1074,8 @@ public final class MdxNetVocalEngine {
                             break;
                         }
                     }
-                    if (stemWriteFrames == 0L) {
-                        // Timed out priming -> emit raw audio so playback never deadlocks
-                        outLen[0] = 0;
-                        return returnScratch;
-                    }
+                    // Whether chunk 0 finished or timed out, mark primed so step 3 emits audio
+                    // (separated if available, raw ramp otherwise) and playback NEVER deadlocks in silence.
                 }
                 primed = true;
             }
