@@ -968,9 +968,40 @@ public final class MdxNetVocalEngine {
             chunksProcessed++;
 
             if (chunksProcessed == 1 || chunksProcessed % 6 == 0) {
+                double inSq = 0.0;
+                double stSq = 0.0;
+                int nonFinite = 0;
+                int nSamples = CHUNK_SAMPLES * 2;
+                int step = 16; // sample every 8th stereo frame (~32,640 samples) in <0.2ms
+                int count = 0;
+                for (int i = 0; i < nSamples; i += step) {
+                    float iv = chunkInPcm[i];
+                    float sv = chunkStemPcm[i];
+                    inSq += iv * iv;
+                    if (Float.isFinite(sv)) {
+                        stSq += sv * sv;
+                    } else {
+                        nonFinite++;
+                    }
+                    count++;
+                }
+                float inRms = count > 0 ? (float) Math.sqrt(inSq / count) : 0f;
+                float stRms = count > 0 ? (float) Math.sqrt(stSq / count) : 0f;
                 Log.i(TAG, String.format(Locale.US,
-                    "MDX chunk #%d [%s/%s]: total=%.0fms (stft=%.0f, npu=%.0f, istft=%.0f) RTF=%.2fx",
-                    chunksProcessed, activeProfile.id, activeProvider, totalMs, stftMs, npuMs, istftMs, smoothedRtf));
+                    "MDX chunk #%d [%s/%s]: total=%.0fms (stft=%.0f, npu=%.0f, istft=%.0f) RTF=%.2fx inRms=%.4f stRms=%.4f nan=%d",
+                    chunksProcessed, activeProfile.id, activeProvider, totalMs, stftMs, npuMs, istftMs, smoothedRtf,
+                    inRms, stRms, nonFinite));
+
+                if (nonFinite > 16 || (inRms > 0.015f && (stRms > inRms * 3.5f || stRms < 0.0003f))) {
+                    lastError = String.format(Locale.US,
+                        "mdx_bad_output(in=%.4f,st=%.4f,nan=%d,%s)", inRms, stRms, nonFinite, activeProvider);
+                    Log.w(TAG, "MDX-Net numerical sanity failed: " + lastError + "; falling back to Band-SCNet");
+                    unavailable = true;
+                    sessionReady = false;
+                    notifyEvent("mdx_fallback_error");
+                    continue;
+                }
+                lastError = String.format(Locale.US, "ok(in=%.3f,st=%.3f,nan=%d)", inRms, stRms, nonFinite);
                 notifyEvent("mdx_perf");
             }
 
@@ -1080,15 +1111,17 @@ public final class MdxNetVocalEngine {
                 workCond.signalAll();
             }
 
-            // 2. Priming wait: collect the first 5.92s chunk (CHUNK_SAMPLES) at decode speed,
-            //    then wait up to 5.0s for chunk 0 to complete on GPU/NPU. If chunk 0 still hasn't
-            //    finished, cleanly fall back to Band-SCNet instead of advancing stemReadFrames past 0.
+            // 2. Priming wait: chunk 0 starts immediately at CHUNK_SAMPLES (5.92s, ~42ms decode),
+            //    and while chunk 0 computes on GPU/NPU (~1.2s) we also pre-roll +3.0s extra input
+            //    cushion (8.92s total). That way chunk 1 starts at t=1.92s with 4.0s of separated
+            //    stem remaining and finishes ~2.8s BEFORE playback ever reaches the 1.0s crossfade!
+            final long primeCushionFrames = CHUNK_SAMPLES + 132_300L; // 393,420 frames (~8.92s)
             if (!primed) {
+                if ((inWriteFrames - stemReadFrames) < primeCushionFrames) {
+                    outLen[0] = 0;
+                    return returnScratch;
+                }
                 if (stemWriteFrames == 0L) {
-                    if ((inWriteFrames - stemReadFrames) < CHUNK_SAMPLES) {
-                        outLen[0] = 0;
-                        return returnScratch;
-                    }
                     workCond.signalAll();
                     long waitDeadline = SystemClock.elapsedRealtime() + 5000L;
                     while (active && sessionReady && stemWriteFrames == 0L && !tooSlow && !unavailable) {
