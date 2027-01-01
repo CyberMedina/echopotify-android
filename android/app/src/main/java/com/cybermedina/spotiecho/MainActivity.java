@@ -591,6 +591,58 @@ public class MainActivity extends BridgeActivity {
         public void stopVoiceSearch() {
             mainHandler.post(() -> stopVoiceSearchInternal(false));
         }
+
+        @JavascriptInterface
+        public boolean isKaraokeSupported() {
+            return audioEngine != null;
+        }
+
+        @JavascriptInterface
+        public String getKaraokeStatus() {
+            if (audioEngine == null) {
+                return "{\"enabled\":false,\"vocalLevel\":0.2,\"modelReady\":false,\"downloading\":false,\"progress\":0,\"engineMode\":\"auto\",\"activeEngine\":\"off\",\"rtf\":0,\"inferMs\":0,\"autoThrottled\":false,\"error\":\"no_engine\"}";
+            }
+            return audioEngine.getKaraokeStatusJson();
+        }
+
+        @JavascriptInterface
+        public boolean setKaraokeEnabled(boolean enabled, float vocalLevel) {
+            if (audioEngine == null) return false;
+            audioEngine.setKaraokeEnabled(enabled, vocalLevel);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setKaraokeVocalLevel(float vocalLevel) {
+            if (audioEngine == null) return false;
+            audioEngine.setKaraokeVocalLevel(vocalLevel);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean setKaraokeEngineMode(String mode) {
+            if (audioEngine == null) return false;
+            audioEngine.setKaraokeEngineMode(mode);
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean downloadKaraokeModel() {
+            if (audioEngine == null) return false;
+            audioEngine.downloadKaraokeModel();
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean deleteKaraokeModel() {
+            if (audioEngine == null) return false;
+            return audioEngine.deleteKaraokeModel();
+        }
+    }
+
+    private void emitKaraokeEvent(String jsonPayload) {
+        if (jsonPayload == null || jsonPayload.isEmpty()) return;
+        evalJsOnUi("(function(){ if(typeof window.onNativeKaraokeEvent==='function'){ window.onNativeKaraokeEvent(" + jsonPayload + "); } })()");
     }
 
     private void emitVoiceEvent(String event, String text, double level, String message) {
@@ -806,6 +858,7 @@ public class MainActivity extends BridgeActivity {
         otaManager = new OtaBundleManager(this);
         mediaCache = NativeMediaDiskCache.getInstance(this);
         audioEngine = MobileLibrespotEngine.getInstance(this);
+        audioEngine.setKaraokeListener(this::emitKaraokeEvent);
         audioEngine.setListener(new MobileLibrespotEngine.EngineListener() {
             @Override
             public void onStatusChanged(String statusJson) {

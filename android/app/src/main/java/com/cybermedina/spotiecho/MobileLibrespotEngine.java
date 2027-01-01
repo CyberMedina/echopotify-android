@@ -121,7 +121,13 @@ public class MobileLibrespotEngine {
         void onPlayerEvent(String eventJson);
     }
 
+    public interface KaraokeListener {
+        void onKaraokeEvent(String jsonPayload);
+    }
+
     private volatile EngineListener listener;
+    private volatile KaraokeListener karaokeListener;
+    final KaraokeVocalSeparator karaokeSeparator;
 
     private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
         switch (focusChange) {
@@ -202,7 +208,42 @@ public class MobileLibrespotEngine {
         }
         this.diagLogFile = new File(appContext.getCacheDir(), "native_diag.log");
         loadPreviousDiagTail();
+        this.karaokeSeparator = new KaraokeVocalSeparator(appContext, jsonPayload -> {
+            KaraokeListener kl = karaokeListener;
+            if (kl != null) {
+                kl.onKaraokeEvent(jsonPayload);
+            }
+            recordDiag("INFO", "KARAOKE " + jsonPayload);
+        });
         registerNativeNetworkCallback();
+    }
+
+    public void setKaraokeListener(KaraokeListener listener) {
+        this.karaokeListener = listener;
+    }
+
+    public void setKaraokeEnabled(boolean enabled, float vocalLevel) {
+        karaokeSeparator.setEnabled(enabled, vocalLevel);
+    }
+
+    public void setKaraokeVocalLevel(float vocalLevel) {
+        karaokeSeparator.setVocalLevel(vocalLevel);
+    }
+
+    public void setKaraokeEngineMode(String mode) {
+        karaokeSeparator.setEngineMode(mode);
+    }
+
+    public void downloadKaraokeModel() {
+        karaokeSeparator.downloadModelAsync();
+    }
+
+    public boolean deleteKaraokeModel() {
+        return karaokeSeparator.deleteModel();
+    }
+
+    public String getKaraokeStatusJson() {
+        return karaokeSeparator.getStatusJson("status");
     }
 
     private void registerNativeNetworkCallback() {
@@ -617,7 +658,7 @@ public class MobileLibrespotEngine {
         }
         long sinceWrite = pcmFlowing ? Math.min(120L, Math.max(0L, now - lastPcmWriteRealtimeMs)) : 0L;
         long writtenMs = (pcmBytesSinceBase * 1000L) / BYTES_PER_SEC + sinceWrite;
-        long pipelineLatencyMs = (audioTrackBufBytes * 1000L) / BYTES_PER_SEC + 30L;
+        long pipelineLatencyMs = (audioTrackBufBytes * 1000L) / BYTES_PER_SEC + 30L + karaokeSeparator.getEffectiveLatencyMs();
         return Math.max(0L, basePositionMs + Math.max(0L, writtenMs - pipelineLatencyMs));
     }
 
@@ -1107,7 +1148,7 @@ public class MobileLibrespotEngine {
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT
         );
-        audioTrackBufBytes = Math.max(minBuf * 2, 16384);
+        audioTrackBufBytes = Math.max(minBuf * 3, 32768);
         audioTrack = new AudioTrack.Builder()
             .setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1385,7 +1426,7 @@ public class MobileLibrespotEngine {
         } else {
             long sinceWrite = pcmFlowing ? Math.min(120L, Math.max(0L, now - lastPcmWriteRealtimeMs)) : 0L;
             long writtenMs = (pcmBytesSinceBase * 1000L) / BYTES_PER_SEC + sinceWrite;
-            long pipelineLatencyMs = (audioTrackBufBytes * 1000L) / BYTES_PER_SEC + 30L;
+            long pipelineLatencyMs = (audioTrackBufBytes * 1000L) / BYTES_PER_SEC + 30L + karaokeSeparator.getEffectiveLatencyMs();
             posMs = basePositionMs + Math.max(0L, writtenMs - pipelineLatencyMs);
         }
         String safeTrack = currentTrackId == null ? "" : currentTrackId.replace("\"", "");
@@ -1422,6 +1463,7 @@ public class MobileLibrespotEngine {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
             } catch (Exception ignored) { }
             byte[] buf = new byte[8192];
+            int[] processedLen = new int[1];
             int carry = 0;
             try {
                 int n;
@@ -1440,14 +1482,18 @@ public class MobileLibrespotEngine {
                     if (!skipOutput) {
                         if (engine.seekMuteUntilRealtimeMs > 0L) {
                             engine.seekMuteUntilRealtimeMs = 0L;
+                            engine.karaokeSeparator.reset();
                         }
                         engine.ensureAudioPlaying();
                         AudioTrack at = engine.audioTrack;
                         if (at == null) break;
 
+                        byte[] outBuf = engine.karaokeSeparator.processPcmS16LE(buf, aligned, processedLen);
+                        int outBytes = processedLen[0];
+
                         int off = 0;
-                        while (off < aligned && engine.running && !engine.explicitlyPaused) {
-                            int w = at.write(buf, off, aligned - off);
+                        while (off < outBytes && engine.running && !engine.explicitlyPaused) {
+                            int w = at.write(outBuf, off, outBytes - off);
                             if (w <= 0) break;
                             off += w;
                             if (engine.explicitlyPaused) break;
@@ -1534,6 +1580,7 @@ public class MobileLibrespotEngine {
                             }
                             engine.emitPlayerEvent(evt, trk, 0L, 0L, "", "", "", "", "", "", "");
                         } else if ("track_changed".equals(evt)) {
+                            engine.karaokeSeparator.reset();
                             if (!engine.ttfaDone && engine.ttfaTrackChangedAtMs == 0L) {
                                 engine.ttfaTrackChangedAtMs = SystemClock.elapsedRealtime();
                             }
