@@ -83,12 +83,20 @@ public class KaraokeVocalSeparator {
     private volatile String lastError = "";
     private volatile float smoothedRtf = 0f;         // Real-time factor (>1.0 means faster than real time)
     private volatile float lastInferMs = 0f;
+    private volatile float avgInferMs = 0f;
+    private volatile float maxInferMs = 0f;
+    private volatile int cpuThreads = 0;
     private volatile boolean aiAutoThrottled = false;
+    private volatile long aiRetryAtRealtimeMs = 0L;
 
     // Smoothed vocal gain to avoid zipper noise while dragging slider
     private float currentVocalLevel = 0.20f;
     private int slowBlockStreak = 0;
     private int aiBlocksProcessed = 0;
+    private int blocksSinceReset = 0;
+    private int perfWindowBlocks = 0;
+    private float perfWindowSumMs = 0f;
+    private float perfWindowMaxMs = 0f;
 
     // ONNX Runtime state (guarded by modelLock)
     private OrtEnvironment ortEnv = null;
@@ -106,36 +114,40 @@ public class KaraokeVocalSeparator {
     private int pingPong = 0;
     private volatile boolean pendingReset = false;
 
-    // Precomputed Radix-2 FFT + Hamming OLA tables (zero allocation in audio loop)
+    // Precomputed Radix-2 FFT + Hamming OLA + vocal-band Wiener tables (zero allocation in audio loop)
     private final int[] bitRev = new int[N_FFT];
     private final float[] cosTab = new float[N_FFT / 2];
     private final float[] sinTab = new float[N_FFT / 2];
     private final float[] window = new float[N_FFT];
     private final float[] olaDenom = new float[OLA_LEN];
+    private final float[] vocalBandWeight = new float[BINS];
 
     // STFT/ISTFT streaming work buffers (audio thread only)
     private final float[] stftHistory = new float[HISTORY * 2];
     private final float[] stftScratch = new float[(HISTORY + BLOCK) * 2];
-    private final float[] prevSynFrames = new float[2 * 3 * 2 * N_FFT]; // [lane][3][ch][N_FFT]
-    private final float[] olaBuf = new float[OLA_LEN * 2 * 2];
+    private final float[] prevSynFrames = new float[3 * 2 * N_FFT]; // [3][ch][N_FFT]
+    private final float[] olaBuf = new float[OLA_LEN * 2];
     private final float[] fftRe = new float[N_FFT];
     private final float[] fftIm = new float[N_FFT];
+    private final float[] fftReR = new float[N_FFT];
+    private final float[] fftImR = new float[N_FFT];
     private final float[] spectralIn = new float[INPUT_SIZE];
     private final float[] spectralOut = new float[OUTPUT_SIZE];
-    private final float[] vocals48k = new float[BLOCK * 2];
     private final float[] accomp48k = new float[BLOCK * 2];
     private final float[] mixed48k = new float[BLOCK * 2];
 
-    // 44.1 kHz <-> 48 kHz streaming resampler state (audio thread only)
+    // 44.1 kHz <-> 48 kHz streaming 4-point Catmull-Rom cubic resampler state (audio thread only)
     private final float[] inBlock48k = new float[BLOCK * 2];
     private int inBlock48kFrames = 0;
     private double upPhase = 0.0;
-    private float upPrevL = 0f, upPrevR = 0f;
-    private boolean upHasPrev = false;
+    private float upL0 = 0f, upL1 = 0f, upL2 = 0f;
+    private float upR0 = 0f, upR1 = 0f, upR2 = 0f;
+    private int upInitCount = 0;
 
     private double downPhase = 0.0;
-    private float downPrevL = 0f, downPrevR = 0f;
-    private boolean downHasPrev = false;
+    private float dnL0 = 0f, dnL1 = 0f, dnL2 = 0f;
+    private float dnR0 = 0f, dnR1 = 0f, dnR2 = 0f;
+    private int dnInitCount = 0;
 
     // Output PCM ring buffer (44.1 kHz S16LE bytes ready for AudioTrack)
     private byte[] outQueue = new byte[65536];
@@ -181,6 +193,22 @@ public class KaraokeVocalSeparator {
                 olaDenom[start + i] += w * w;
             }
         }
+        // Smooth vocal-band taper for Wiener bleed suppression (48kHz / 2048 = 23.4375 Hz/bin):
+        // <140 Hz (k<6): 0.0 (preserves kick & sub-bass)
+        // 140..280 Hz (k=6..12): smooth ramp up
+        // 280..7030 Hz (k=12..300): 1.0 (lead vocal fundamentals, formants, sibilance)
+        // 7030..8900 Hz (k=300..380): smooth ramp down (preserves cymbals/air above 8.9 kHz)
+        for (int k = 0; k < BINS; k++) {
+            if (k < 6 || k > 380) {
+                vocalBandWeight[k] = 0f;
+            } else if (k < 12) {
+                vocalBandWeight[k] = (k - 6) / 6.0f;
+            } else if (k <= 300) {
+                vocalBandWeight[k] = 1.0f;
+            } else {
+                vocalBandWeight[k] = (380 - k) / 80.0f;
+            }
+        }
     }
 
     private void initDspFilters() {
@@ -222,6 +250,7 @@ public class KaraokeVocalSeparator {
         if (enable && !wasEnabled) {
             this.currentVocalLevel = clamped;
             this.aiAutoThrottled = false;
+            this.aiRetryAtRealtimeMs = 0L;
             this.slowBlockStreak = 0;
             this.pendingReset = true;
             if (modelReady && !"dsp".equals(engineMode)) {
@@ -245,6 +274,7 @@ public class KaraokeVocalSeparator {
             this.engineMode = mode;
             if (!"dsp".equals(mode)) {
                 this.aiAutoThrottled = false;
+                this.aiRetryAtRealtimeMs = 0L;
                 this.slowBlockStreak = 0;
                 if (modelReady && enabled) {
                     ioExecutor.execute(this::ensureSessionLoaded);
@@ -365,20 +395,23 @@ public class KaraokeVocalSeparator {
                 }
                 int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
                 int threads = Math.min(4, Math.max(2, cores / 2));
+                cpuThreads = threads;
 
+                // Band-SCNet's 29-input recurrent graph is ~2-3x faster on ONNX Runtime's
+                // native CPU EP than through XNNPACK partitioning (matches sing-for-android
+                // benchmarks: 7.9 ms CPU EP vs 15.9 ms XNNPACK per 4096-sample block).
+                OrtSession session;
                 OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                opts.setIntraOpNumThreads(threads);
-                opts.setInterOpNumThreads(1);
                 try {
-                    Map<String, String> xnnOpts = new HashMap<>();
-                    xnnOpts.put("intra_op_num_threads", String.valueOf(threads));
-                    opts.addXnnpack(xnnOpts);
-                } catch (Throwable ignored) {
-                    // XNNPACK EP is optional; standard optimized CPU EP handles all ops cleanly
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                    opts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL);
+                    opts.setIntraOpNumThreads(threads);
+                    opts.setInterOpNumThreads(1);
+                    session = ortEnv.createSession(modelFile.getAbsolutePath(), opts);
+                } finally {
+                    try { opts.close(); } catch (Throwable ignored) { }
                 }
 
-                OrtSession session = ortEnv.createSession(modelFile.getAbsolutePath(), opts);
                 List<String> inNames = new ArrayList<>(session.getInputNames());
                 List<String> outNames = new ArrayList<>(session.getOutputNames());
                 if (inNames.size() != 29 || outNames.size() != 29) {
@@ -429,7 +462,7 @@ public class KaraokeVocalSeparator {
                 ortSession = session;
                 lastError = "";
                 pendingReset = true;
-                Log.i(TAG, "Band-SCNet ONNX session initialized (threads=" + threads + ", shape=" + Arrays.toString(mInShape) + ")");
+                Log.i(TAG, "Band-SCNet ONNX CPU EP initialized (threads=" + threads + ", shape=" + Arrays.toString(mInShape) + ")");
                 emitStatusEvent("ai_loaded");
             } catch (Throwable t) {
                 lastError = "onnx_init:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
@@ -455,11 +488,13 @@ public class KaraokeVocalSeparator {
         Arrays.fill(prevSynFrames, 0f);
         inBlock48kFrames = 0;
         upPhase = 0.0;
-        upHasPrev = false;
+        upInitCount = 0;
         downPhase = 0.0;
-        downHasPrev = false;
+        dnInitCount = 0;
         outQueueHead = 0;
         outQueueTail = 0;
+        blocksSinceReset = 0;
+        slowBlockStreak = 0;
         midLpL.reset();
         midLpR.reset();
         midHpL.reset();
@@ -536,6 +571,17 @@ public class KaraokeVocalSeparator {
             }
         }
 
+        if (aiAutoThrottled && !"dsp".equals(engineMode) && aiRetryAtRealtimeMs > 0L
+            && SystemClock.elapsedRealtime() >= aiRetryAtRealtimeMs) {
+            aiAutoThrottled = false;
+            aiRetryAtRealtimeMs = 0L;
+            slowBlockStreak = 0;
+            synchronized (modelLock) {
+                resetInternalStateLocked();
+            }
+            emitStatusEvent("ai_recover");
+        }
+
         boolean wantAi = !"dsp".equals(engineMode) && !aiAutoThrottled && ortSession != null;
         if (wantAi) {
             if (!"ai".equals(activeEngine)) {
@@ -561,21 +607,21 @@ public class KaraokeVocalSeparator {
         int inFrames44k = alignedBytes / 4;
         final double step44Per48 = (double) SRC_RATE / (double) MODEL_RATE; // 0.91875
 
-        // Convert incoming S16LE stereo to float & stream-resample 44.1 kHz -> 48 kHz
+        // Convert incoming S16LE stereo to float & stream-resample 44.1 kHz -> 48 kHz (4-pt Catmull-Rom)
         for (int i = 0; i < inFrames44k; i++) {
             int bi = i * 4;
             float curL = ((short) ((input[bi] & 0xFF) | (input[bi + 1] << 8))) * (1.0f / 32768.0f);
             float curR = ((short) ((input[bi + 2] & 0xFF) | (input[bi + 3] << 8))) * (1.0f / 32768.0f);
-            if (!upHasPrev) {
-                upPrevL = curL;
-                upPrevR = curR;
-                upHasPrev = true;
+            if (upInitCount == 0) {
+                upL0 = upL1 = upL2 = curL;
+                upR0 = upR1 = upR2 = curR;
+                upInitCount = 1;
             }
             while (upPhase < 1.0) {
                 float a = (float) upPhase;
                 int dst = inBlock48kFrames * 2;
-                inBlock48k[dst] = upPrevL + (curL - upPrevL) * a;
-                inBlock48k[dst + 1] = upPrevR + (curR - upPrevR) * a;
+                inBlock48k[dst] = catmullRom(upL0, upL1, upL2, curL, a);
+                inBlock48k[dst + 1] = catmullRom(upR0, upR1, upR2, curR, a);
                 inBlock48kFrames++;
                 if (inBlock48kFrames >= BLOCK) {
                     runBandScnetBlock();
@@ -584,8 +630,8 @@ public class KaraokeVocalSeparator {
                 upPhase += step44Per48;
             }
             upPhase -= 1.0;
-            upPrevL = curL;
-            upPrevR = curR;
+            upL0 = upL1; upL1 = upL2; upL2 = curL;
+            upR0 = upR1; upR1 = upR2; upR2 = curR;
         }
 
         int avail = outQueueTail - outQueueHead;
@@ -655,7 +701,7 @@ public class KaraokeVocalSeparator {
                         }
                     }
                     pingPong = useA ? 1 : 0;
-                    synthesizeVocalsIstft(spectralOut, vocals48k);
+                    synthesizeAccompIstft(spectralOut, accomp48k);
                     inferOk = true;
                 } catch (Throwable t) {
                     lastError = "infer:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
@@ -668,68 +714,86 @@ public class KaraokeVocalSeparator {
         lastInferMs = elapsedMs;
         if (elapsedMs > 0.1f) {
             float rtf = BLOCK_DURATION_MS / elapsedMs;
-            smoothedRtf = smoothedRtf <= 0f ? rtf : (smoothedRtf * 0.80f + rtf * 0.20f);
+            smoothedRtf = smoothedRtf <= 0f ? rtf : (smoothedRtf * 0.85f + rtf * 0.15f);
         }
 
         if (!inferOk) {
-            // Pass-through original block if inference failed
+            // Pass-through original block if inference failed; retry after 15s
             System.arraycopy(inBlock48k, 0, mixed48k, 0, BLOCK * 2);
             aiAutoThrottled = true;
+            aiRetryAtRealtimeMs = SystemClock.elapsedRealtime() + 15_000L;
             emitStatusEvent("ai_fallback_error");
         } else {
             aiBlocksProcessed++;
-            if (aiBlocksProcessed == 12) {
+            blocksSinceReset++;
+            perfWindowBlocks++;
+            perfWindowSumMs += elapsedMs;
+            if (elapsedMs > perfWindowMaxMs) perfWindowMaxMs = elapsedMs;
+
+            if (aiBlocksProcessed == 12 || perfWindowBlocks >= 350) {
+                avgInferMs = perfWindowSumMs / Math.max(1, perfWindowBlocks);
+                maxInferMs = perfWindowMaxMs;
+                perfWindowBlocks = 0;
+                perfWindowSumMs = 0f;
+                perfWindowMaxMs = 0f;
                 emitStatusEvent("ai_perf");
             }
-            // Auto-protect audio glitching on slow CPUs (only in "auto" mode, after 3 warmup blocks)
-            if ("auto".equals(engineMode) && aiBlocksProcessed > 3) {
-                if (elapsedMs > BLOCK_DURATION_MS * 0.96f) {
+
+            // Auto-protect audio glitching ONLY on sustained CPU overload (ignore track-change
+            // warmup burst of first 8 blocks, require 12 consecutive slow blocks AND RTF < 0.95,
+            // and automatically retry AI after 25s so temporary CPU spikes never stick on DSP).
+            if ("auto".equals(engineMode) && blocksSinceReset > 8) {
+                if (elapsedMs > BLOCK_DURATION_MS * 1.05f) {
                     slowBlockStreak++;
-                    if (slowBlockStreak >= 6) {
+                    if (slowBlockStreak >= 12 && smoothedRtf < 0.95f) {
                         aiAutoThrottled = true;
+                        aiRetryAtRealtimeMs = SystemClock.elapsedRealtime() + 25_000L;
+                        avgInferMs = perfWindowBlocks > 0 ? (perfWindowSumMs / perfWindowBlocks) : elapsedMs;
+                        maxInferMs = Math.max(perfWindowMaxMs, elapsedMs);
                         Log.w(TAG, String.format(Locale.US,
-                            "Band-SCNet too slow on this CPU (avg %.1fms > %.1fms, RTF=%.2fx); switching to DSP",
+                            "Band-SCNet sustained overload (last %.1fms > %.1fms, RTF=%.2fx); temporary DSP fallback for 25s",
                             elapsedMs, BLOCK_DURATION_MS, smoothedRtf));
                         emitStatusEvent("ai_fallback_slow");
                     }
-                } else {
-                    slowBlockStreak = 0;
+                } else if (slowBlockStreak > 0) {
+                    slowBlockStreak = Math.max(0, slowBlockStreak - 2);
                 }
             }
 
-            // Phase-aligned Apple Music Sing subtraction:
-            // stftScratch[0..BLOCK*2-1] is the exact 1536-sample-delayed original 48kHz mix,
-            // preserving 100% of cymbals, transients, and original mastering at every vocal level!
+            // Phase-aligned Apple Music Sing blend:
+            // cur = 0.0 -> 100% Band-SCNet accompaniment (groups 1+2+3 + Wiener vocal-bleed suppression, ~10.8+ dB Inst SDR)
+            // cur = 1.0 -> 100% exact 1536-sample-delayed original 48kHz mix (stftScratch, zero mastering loss)
             float tgt = targetVocalLevel;
             float cur = currentVocalLevel;
             float alpha = 0.0025f;
             for (int n = 0; n < BLOCK; n++) {
                 cur += (tgt - cur) * alpha;
-                float removeAmt = 1.0f - cur;
                 int idx = n * 2;
-                float l = stftScratch[idx] - removeAmt * vocals48k[idx];
-                float r = stftScratch[idx + 1] - removeAmt * vocals48k[idx + 1];
+                float aL = accomp48k[idx];
+                float aR = accomp48k[idx + 1];
+                float l = aL + cur * (stftScratch[idx] - aL);
+                float r = aR + cur * (stftScratch[idx + 1] - aR);
                 mixed48k[idx] = softClip(l);
                 mixed48k[idx + 1] = softClip(r);
             }
             currentVocalLevel = cur;
         }
 
-        // Downsample 48 kHz -> 44.1 kHz and append S16LE bytes to outQueue
+        // Downsample 48 kHz -> 44.1 kHz (4-pt Catmull-Rom) and append S16LE bytes to outQueue
         final double step48Per44 = (double) MODEL_RATE / (double) SRC_RATE; // 1.08843537
         ensureOutQueueCapacity(BLOCK * 4);
         for (int i = 0; i < BLOCK; i++) {
             float curL = mixed48k[i * 2];
             float curR = mixed48k[i * 2 + 1];
-            if (!downHasPrev) {
-                downPrevL = curL;
-                downPrevR = curR;
-                downHasPrev = true;
+            if (dnInitCount == 0) {
+                dnL0 = dnL1 = dnL2 = curL;
+                dnR0 = dnR1 = dnR2 = curR;
+                dnInitCount = 1;
             }
             while (downPhase < 1.0) {
                 float a = (float) downPhase;
-                float outL = downPrevL + (curL - downPrevL) * a;
-                float outR = downPrevR + (curR - downPrevR) * a;
+                float outL = catmullRom(dnL0, dnL1, dnL2, curL, a);
+                float outR = catmullRom(dnR0, dnR1, dnR2, curR, a);
                 short sL = floatToS16(outL);
                 short sR = floatToS16(outR);
                 outQueue[outQueueTail++] = (byte) (sL & 0xFF);
@@ -739,9 +803,16 @@ public class KaraokeVocalSeparator {
                 downPhase += step48Per44;
             }
             downPhase -= 1.0;
-            downPrevL = curL;
-            downPrevR = curR;
+            dnL0 = dnL1; dnL1 = dnL2; dnL2 = curL;
+            dnR0 = dnR1; dnR1 = dnR2; dnR2 = curR;
         }
+    }
+
+    private static float catmullRom(float y0, float y1, float y2, float y3, float t) {
+        float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+        float a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float a2 = -0.5f * y0 + 0.5f * y2;
+        return ((a0 * t + a1) * t + a2) * t + y1;
     }
 
     private void ensureOutQueueCapacity(int extraBytes) {
@@ -789,15 +860,17 @@ public class KaraokeVocalSeparator {
     }
 
     /**
-     * Band-SCNet single-lane Vocal ISTFT synthesis (2x faster than dual-lane):
-     * [1, 1024, 8, 16] group 0 -> phase-aligned stereo vocals48k.
+     * Band-SCNet single-lane Accompaniment ISTFT synthesis with stereo-linked Wiener vocal-bleed suppression:
+     * sums groups 1+2+3 (drums+bass+other, 10.77 dB Inst SDR) and applies a smooth stereo-linked Wiener
+     * mask using group 0 (vocals) in the 140 Hz - 8.9 kHz band to suppress residual vocal/reverb bleed
+     * without punching holes in drums, bass, or stereo imaging.
      */
-    private void synthesizeVocalsIstft(float[] tensorIn, float[] vocalsOut) {
+    private void synthesizeAccompIstft(float[] tensorIn, float[] accompOut) {
         final int outStride = FRAMES * PLANES_OUT; // 128
         final float invN = 1.0f / N_FFT;
         Arrays.fill(olaBuf, 0, OLA_LEN * 2, 0f);
 
-        // 1. Cached last 3 vocal frames from previous block at hops 0, 512, 1024
+        // 1. Cached last 3 accompaniment frames from previous block at hops 0, 512, 1024
         for (int ch = 0; ch < 2; ch++) {
             for (int j = 0; j < 3; j++) {
                 int srcBase = (j * 2 + ch) * N_FFT;
@@ -808,33 +881,71 @@ public class KaraokeVocalSeparator {
             }
         }
 
-        // 2. Inverse FFT of 8 predicted vocal frames (group 0), windowed & overlap-added
+        // 2. Inverse FFT of 8 predicted accompaniment frames (groups 1+2+3 + Wiener bleed suppression)
         for (int t = 0; t < FRAMES; t++) {
             int dstStart = (t + 3) * HOP;
-            for (int ch = 0; ch < 2; ch++) {
-                int basePlane = t * PLANES_OUT + ch * 2;
-                for (int k = 0; k < BINS; k++) {
-                    int idx = k * outStride + basePlane;
-                    fftRe[k] = tensorIn[idx];
-                    fftIm[k] = tensorIn[idx + 1];
-                }
-                fftRe[BINS] = 0f;
-                fftIm[BINS] = 0f;
-                for (int k = 1; k < BINS; k++) {
-                    fftRe[N_FFT - k] = fftRe[k];
-                    fftIm[N_FFT - k] = -fftIm[k];
+            int framePlane = t * PLANES_OUT;
+
+            for (int k = 0; k < BINS; k++) {
+                int base = k * outStride + framePlane;
+                // Group 0: vocals (L_re, L_im, R_re, R_im)
+                float vReL = tensorIn[base];
+                float vImL = tensorIn[base + 1];
+                float vReR = tensorIn[base + 2];
+                float vImR = tensorIn[base + 3];
+
+                // Groups 1 + 2 + 3: drums + bass + other = accompaniment
+                float aReL = tensorIn[base + 4] + tensorIn[base + 8] + tensorIn[base + 12];
+                float aImL = tensorIn[base + 5] + tensorIn[base + 9] + tensorIn[base + 13];
+                float aReR = tensorIn[base + 6] + tensorIn[base + 10] + tensorIn[base + 14];
+                float aImR = tensorIn[base + 7] + tensorIn[base + 11] + tensorIn[base + 15];
+
+                // Stereo-linked Wiener vocal-bleed suppression in vocal band (140 Hz - 8.9 kHz)
+                float bw = vocalBandWeight[k];
+                if (bw > 0f) {
+                    float aPow = aReL * aReL + aImL * aImL + aReR * aReR + aImR * aImR;
+                    float vPow = vReL * vReL + vImL * vImL + vReR * vReR + vImR * vImR;
+                    float w = aPow / (aPow + 0.55f * vPow + 1e-10f);
+                    if (w < 0.10f) w = 0.10f;
+                    float gain = 1.0f - bw * (1.0f - w);
+                    aReL *= gain;
+                    aImL *= gain;
+                    aReR *= gain;
+                    aImR *= gain;
                 }
 
-                fftRadix2(fftRe, fftIm, true);
+                fftRe[k] = aReL;
+                fftIm[k] = aImL;
+                fftReR[k] = aReR;
+                fftImR[k] = aImR;
+            }
 
-                boolean cacheFrame = (t >= FRAMES - 3);
-                int cacheBase = cacheFrame ? (((t - (FRAMES - 3)) * 2 + ch) * N_FFT) : 0;
-                for (int i = 0; i < N_FFT; i++) {
-                    float val = (fftRe[i] * invN) * window[i];
-                    olaBuf[(dstStart + i) * 2 + ch] += val;
-                    if (cacheFrame) {
-                        prevSynFrames[cacheBase + i] = val;
-                    }
+            // Conjugate symmetry for real-valued inverse FFT (zero Nyquist bin)
+            fftRe[BINS] = 0f;  fftIm[BINS] = 0f;
+            fftReR[BINS] = 0f; fftImR[BINS] = 0f;
+            for (int k = 1; k < BINS; k++) {
+                fftRe[N_FFT - k] = fftRe[k];
+                fftIm[N_FFT - k] = -fftIm[k];
+                fftReR[N_FFT - k] = fftReR[k];
+                fftImR[N_FFT - k] = -fftImR[k];
+            }
+
+            fftRadix2(fftRe, fftIm, true);
+            fftRadix2(fftReR, fftImR, true);
+
+            boolean cacheFrame = (t >= FRAMES - 3);
+            int cacheBaseL = cacheFrame ? (((t - (FRAMES - 3)) * 2) * N_FFT) : 0;
+            int cacheBaseR = cacheFrame ? (((t - (FRAMES - 3)) * 2 + 1) * N_FFT) : 0;
+            for (int i = 0; i < N_FFT; i++) {
+                float wScale = invN * window[i];
+                float valL = fftRe[i] * wScale;
+                float valR = fftReR[i] * wScale;
+                int olaIdx = (dstStart + i) * 2;
+                olaBuf[olaIdx] += valL;
+                olaBuf[olaIdx + 1] += valR;
+                if (cacheFrame) {
+                    prevSynFrames[cacheBaseL + i] = valL;
+                    prevSynFrames[cacheBaseR + i] = valR;
                 }
             }
         }
@@ -845,8 +956,8 @@ public class KaraokeVocalSeparator {
             float invDen = den > 1e-8f ? (1.0f / den) : 0f;
             int olaBase = (HISTORY + n) * 2;
             int outIdx = n * 2;
-            vocalsOut[outIdx] = olaBuf[olaBase] * invDen;
-            vocalsOut[outIdx + 1] = olaBuf[olaBase + 1] * invDen;
+            accompOut[outIdx] = olaBuf[olaBase] * invDen;
+            accompOut[outIdx + 1] = olaBuf[olaBase + 1] * invDen;
         }
     }
 
@@ -910,11 +1021,11 @@ public class KaraokeVocalSeparator {
             float side = 0.5f * (voxBandL - voxBandR);
 
             // Attenuate centered vocals according to slider, gently widen side so mix stays full
-            float midGain = 0.08f + 0.92f * cur;
-            float sideBoost = 1.0f + (1.0f - cur) * 0.28f;
+            float midGain = 0.02f + 0.98f * cur;
+            float sideBoost = 1.0f + (1.0f - cur) * 0.25f;
             float highMid = 0.5f * (highL + highR);
             float highSide = 0.5f * (highL - highR);
-            float highMidGain = 0.55f + 0.45f * cur;
+            float highMidGain = 0.30f + 0.70f * cur;
 
             float outL = lowL + (mid * midGain + side * sideBoost) + (highMid * highMidGain + highSide);
             float outR = lowR + (mid * midGain - side * sideBoost) + (highMid * highMidGain - highSide);
@@ -947,7 +1058,8 @@ public class KaraokeVocalSeparator {
         return String.format(Locale.US,
             "{\"event\":\"%s\",\"enabled\":%s,\"vocalLevel\":%.3f,\"modelReady\":%s,\"downloading\":%s,"
                 + "\"progress\":%d,\"engineMode\":\"%s\",\"activeEngine\":\"%s\",\"rtf\":%.2f,"
-                + "\"inferMs\":%.1f,\"autoThrottled\":%s,\"error\":\"%s\"}",
+                + "\"inferMs\":%.1f,\"avgInferMs\":%.1f,\"maxInferMs\":%.1f,\"threads\":%d,"
+                + "\"autoThrottled\":%s,\"error\":\"%s\"}",
             eventName != null ? eventName : "status",
             enabled ? "true" : "false",
             targetVocalLevel,
@@ -958,6 +1070,9 @@ public class KaraokeVocalSeparator {
             activeEngine,
             smoothedRtf,
             lastInferMs,
+            avgInferMs,
+            maxInferMs,
+            cpuThreads,
             aiAutoThrottled ? "true" : "false",
             safeErr
         );
