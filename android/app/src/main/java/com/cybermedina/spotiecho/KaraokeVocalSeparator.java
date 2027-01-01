@@ -455,7 +455,9 @@ public class KaraokeVocalSeparator {
                     ortEnv = OrtEnvironment.getEnvironment();
                 }
                 int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
-                int threads = Math.min(4, Math.max(2, cores / 2));
+                // Cap at 3 threads on 8-core big.LITTLE SoCs (e.g. 4xA78 + 4xA55) so 1 big core
+                // stays free for AudioFlinger/UI and ORT workers don't get preempted onto LITTLE cores.
+                int threads = Math.min(3, Math.max(2, cores / 2));
                 cpuThreads = threads;
 
                 // Band-SCNet's 29-input recurrent graph is ~2-3x faster on ONNX Runtime's
@@ -468,6 +470,10 @@ public class KaraokeVocalSeparator {
                     opts.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL);
                     opts.setIntraOpNumThreads(threads);
                     opts.setInterOpNumThreads(1);
+                    // Disable threadpool busy-spinning & flush FP32 denormals to cut thermal throttling
+                    // during multi-song karaoke sessions on mid-range mobile SoCs.
+                    opts.addConfigEntry("session.intra_op.allow_spinning", "0");
+                    opts.addConfigEntry("session.set_denormal_as_zero", "1");
                     session = ortEnv.createSession(modelFile.getAbsolutePath(), opts);
                 } finally {
                     try { opts.close(); } catch (Throwable ignored) { }

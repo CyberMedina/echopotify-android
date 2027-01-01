@@ -1150,7 +1150,7 @@ public class MobileLibrespotEngine {
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT
         );
-        audioTrackBufBytes = Math.max(minBuf * 3, 49152);
+        audioTrackBufBytes = Math.max(minBuf * 4, 65536);
         audioTrack = new AudioTrack.Builder()
             .setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1462,7 +1462,7 @@ public class MobileLibrespotEngine {
         @Override
         public void run() {
             try {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
             } catch (Exception ignored) { }
             byte[] buf = new byte[8192];
             int[] processedLen = new int[1];
