@@ -1150,7 +1150,7 @@ public class MobileLibrespotEngine {
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT
         );
-        audioTrackBufBytes = Math.max(minBuf * 3, 32768);
+        audioTrackBufBytes = Math.max(minBuf * 3, 49152);
         audioTrack = new AudioTrack.Builder()
             .setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)

@@ -114,13 +114,21 @@ public class KaraokeVocalSeparator {
     private int pingPong = 0;
     private volatile boolean pendingReset = false;
 
-    // Precomputed Radix-2 FFT + Hamming OLA + vocal-band Wiener tables (zero allocation in audio loop)
+    // Exact rational 44.1 kHz <-> 48 kHz polyphase Kaiser-windowed sinc resampler (147 : 160, 32 taps, ~90 dB SINAD)
+    private static final int RESAMP_L_UP = 160;   // 48000 / 300
+    private static final int RESAMP_M_UP = 147;   // 44100 / 300
+    private static final int RESAMP_TAPS = 32;
+    private static final int RESAMP_HALF = RESAMP_TAPS / 2;
+    private static final int RESAMP_MASK = RESAMP_TAPS - 1;
+
+    // Precomputed Radix-2 FFT + Hamming OLA + Polyphase Sinc tables (zero allocation in audio loop)
     private final int[] bitRev = new int[N_FFT];
     private final float[] cosTab = new float[N_FFT / 2];
     private final float[] sinTab = new float[N_FFT / 2];
     private final float[] window = new float[N_FFT];
     private final float[] olaDenom = new float[OLA_LEN];
-    private final float[] vocalBandWeight = new float[BINS];
+    private final float[] upCoeffs = new float[RESAMP_L_UP * RESAMP_TAPS];
+    private final float[] dnCoeffs = new float[RESAMP_M_UP * RESAMP_TAPS];
 
     // STFT/ISTFT streaming work buffers (audio thread only)
     private final float[] stftHistory = new float[HISTORY * 2];
@@ -136,18 +144,18 @@ public class KaraokeVocalSeparator {
     private final float[] accomp48k = new float[BLOCK * 2];
     private final float[] mixed48k = new float[BLOCK * 2];
 
-    // 44.1 kHz <-> 48 kHz streaming 4-point Catmull-Rom cubic resampler state (audio thread only)
+    // 44.1 kHz <-> 48 kHz streaming polyphase sinc state (mirrored 64-float ring for contiguous dot product)
     private final float[] inBlock48k = new float[BLOCK * 2];
     private int inBlock48kFrames = 0;
-    private double upPhase = 0.0;
-    private float upL0 = 0f, upL1 = 0f, upL2 = 0f;
-    private float upR0 = 0f, upR1 = 0f, upR2 = 0f;
-    private int upInitCount = 0;
+    private final float[] upHistL = new float[RESAMP_TAPS * 2];
+    private final float[] upHistR = new float[RESAMP_TAPS * 2];
+    private int upHistPos = 0;
+    private int upPhaseInt = 0;
 
-    private double downPhase = 0.0;
-    private float dnL0 = 0f, dnL1 = 0f, dnL2 = 0f;
-    private float dnR0 = 0f, dnR1 = 0f, dnR2 = 0f;
-    private int dnInitCount = 0;
+    private final float[] dnHistL = new float[RESAMP_TAPS * 2];
+    private final float[] dnHistR = new float[RESAMP_TAPS * 2];
+    private int dnHistPos = 0;
+    private int dnPhaseInt = 0;
 
     // Output PCM ring buffer (44.1 kHz S16LE bytes ready for AudioTrack)
     private byte[] outQueue = new byte[65536];
@@ -193,22 +201,46 @@ public class KaraokeVocalSeparator {
                 olaDenom[start + i] += w * w;
             }
         }
-        // Smooth vocal-band taper for Wiener bleed suppression (48kHz / 2048 = 23.4375 Hz/bin):
-        // <140 Hz (k<6): 0.0 (preserves kick & sub-bass)
-        // 140..280 Hz (k=6..12): smooth ramp up
-        // 280..7030 Hz (k=12..300): 1.0 (lead vocal fundamentals, formants, sibilance)
-        // 7030..8900 Hz (k=300..380): smooth ramp down (preserves cymbals/air above 8.9 kHz)
-        for (int k = 0; k < BINS; k++) {
-            if (k < 6 || k > 380) {
-                vocalBandWeight[k] = 0f;
-            } else if (k < 12) {
-                vocalBandWeight[k] = (k - 6) / 6.0f;
-            } else if (k <= 300) {
-                vocalBandWeight[k] = 1.0f;
-            } else {
-                vocalBandWeight[k] = (380 - k) / 80.0f;
+        buildPolyphaseSincTable(upCoeffs, RESAMP_L_UP, RESAMP_M_UP);
+        buildPolyphaseSincTable(dnCoeffs, RESAMP_M_UP, RESAMP_L_UP);
+    }
+
+    private static void buildPolyphaseSincTable(float[] table, int L, int M) {
+        final double beta = 8.5;
+        final double invI0Beta = 1.0 / besselI0(beta);
+        final double fc = 0.465 * Math.min(1.0, (double) L / (double) M);
+        final double[] tmp = new double[RESAMP_TAPS];
+        for (int p = 0; p < L; p++) {
+            double frac = (double) p / (double) L;
+            double sum = 0.0;
+            for (int k = 0; k < RESAMP_TAPS; k++) {
+                double x = (k - (RESAMP_HALF - 1)) - frac;
+                double u = x / (double) RESAMP_HALF;
+                double w = Math.abs(u) >= 1.0 ? 0.0 : (besselI0(beta * Math.sqrt(1.0 - u * u)) * invI0Beta);
+                double arg = 2.0 * fc * x;
+                double sinc = Math.abs(arg) < 1e-12 ? 1.0 : (Math.sin(Math.PI * arg) / (Math.PI * arg));
+                double v = 2.0 * fc * sinc * w;
+                tmp[k] = v;
+                sum += v;
+            }
+            double invSum = sum != 0.0 ? (1.0 / sum) : 1.0;
+            int base = p * RESAMP_TAPS;
+            for (int k = 0; k < RESAMP_TAPS; k++) {
+                table[base + k] = (float) (tmp[k] * invSum);
             }
         }
+    }
+
+    private static double besselI0(double x) {
+        double sum = 1.0;
+        double y = 0.25 * x * x;
+        double term = 1.0;
+        for (int k = 1; k <= 25; k++) {
+            term *= y / (k * k);
+            sum += term;
+            if (term < sum * 1e-15) break;
+        }
+        return sum;
     }
 
     private void initDspFilters() {
@@ -486,11 +518,15 @@ public class KaraokeVocalSeparator {
     private void resetInternalStateLocked() {
         Arrays.fill(stftHistory, 0f);
         Arrays.fill(prevSynFrames, 0f);
+        Arrays.fill(upHistL, 0f);
+        Arrays.fill(upHistR, 0f);
+        Arrays.fill(dnHistL, 0f);
+        Arrays.fill(dnHistR, 0f);
         inBlock48kFrames = 0;
-        upPhase = 0.0;
-        upInitCount = 0;
-        downPhase = 0.0;
-        dnInitCount = 0;
+        upHistPos = 0;
+        upPhaseInt = 0;
+        dnHistPos = 0;
+        dnPhaseInt = 0;
         outQueueHead = 0;
         outQueueTail = 0;
         blocksSinceReset = 0;
@@ -605,33 +641,40 @@ public class KaraokeVocalSeparator {
      */
     private byte[] processAiChunk(byte[] input, int alignedBytes, int[] outLen) {
         int inFrames44k = alignedBytes / 4;
-        final double step44Per48 = (double) SRC_RATE / (double) MODEL_RATE; // 0.91875
 
-        // Convert incoming S16LE stereo to float & stream-resample 44.1 kHz -> 48 kHz (4-pt Catmull-Rom)
+        // Convert incoming S16LE stereo to float & stream-resample 44.1 kHz -> 48 kHz (32-tap Kaiser polyphase sinc)
         for (int i = 0; i < inFrames44k; i++) {
             int bi = i * 4;
             float curL = ((short) ((input[bi] & 0xFF) | (input[bi + 1] << 8))) * (1.0f / 32768.0f);
             float curR = ((short) ((input[bi + 2] & 0xFF) | (input[bi + 3] << 8))) * (1.0f / 32768.0f);
-            if (upInitCount == 0) {
-                upL0 = upL1 = upL2 = curL;
-                upR0 = upR1 = upR2 = curR;
-                upInitCount = 1;
-            }
-            while (upPhase < 1.0) {
-                float a = (float) upPhase;
+
+            // Push sample into mirrored 64-float ring so [upHistPos .. upHistPos+31] is contiguous chronological
+            upHistL[upHistPos] = curL;
+            upHistL[upHistPos + RESAMP_TAPS] = curL;
+            upHistR[upHistPos] = curR;
+            upHistR[upHistPos + RESAMP_TAPS] = curR;
+            upHistPos = (upHistPos + 1) & RESAMP_MASK;
+
+            while (upPhaseInt < RESAMP_L_UP) {
+                int cBase = upPhaseInt * RESAMP_TAPS;
+                float sumL = 0f;
+                float sumR = 0f;
+                for (int k = 0; k < RESAMP_TAPS; k++) {
+                    float c = upCoeffs[cBase + k];
+                    sumL += upHistL[upHistPos + k] * c;
+                    sumR += upHistR[upHistPos + k] * c;
+                }
                 int dst = inBlock48kFrames * 2;
-                inBlock48k[dst] = catmullRom(upL0, upL1, upL2, curL, a);
-                inBlock48k[dst + 1] = catmullRom(upR0, upR1, upR2, curR, a);
+                inBlock48k[dst] = sumL;
+                inBlock48k[dst + 1] = sumR;
                 inBlock48kFrames++;
                 if (inBlock48kFrames >= BLOCK) {
                     runBandScnetBlock();
                     inBlock48kFrames = 0;
                 }
-                upPhase += step44Per48;
+                upPhaseInt += RESAMP_M_UP;
             }
-            upPhase -= 1.0;
-            upL0 = upL1; upL1 = upL2; upL2 = curL;
-            upR0 = upR1; upR1 = upR2; upR2 = curR;
+            upPhaseInt -= RESAMP_L_UP;
         }
 
         int avail = outQueueTail - outQueueHead;
@@ -761,7 +804,7 @@ public class KaraokeVocalSeparator {
             }
 
             // Phase-aligned Apple Music Sing blend:
-            // cur = 0.0 -> 100% Band-SCNet accompaniment (groups 1+2+3 + Wiener vocal-bleed suppression, ~10.8+ dB Inst SDR)
+            // cur = 0.0 -> 100% pure Band-SCNet accompaniment (groups 1+2+3, clean neural instrumental)
             // cur = 1.0 -> 100% exact 1536-sample-delayed original 48kHz mix (stftScratch, zero mastering loss)
             float tgt = targetVocalLevel;
             float cur = currentVocalLevel;
@@ -779,40 +822,37 @@ public class KaraokeVocalSeparator {
             currentVocalLevel = cur;
         }
 
-        // Downsample 48 kHz -> 44.1 kHz (4-pt Catmull-Rom) and append S16LE bytes to outQueue
-        final double step48Per44 = (double) MODEL_RATE / (double) SRC_RATE; // 1.08843537
+        // Downsample 48 kHz -> 44.1 kHz (32-tap Kaiser polyphase sinc, exact 147/160) and append S16LE bytes
         ensureOutQueueCapacity(BLOCK * 4);
         for (int i = 0; i < BLOCK; i++) {
             float curL = mixed48k[i * 2];
             float curR = mixed48k[i * 2 + 1];
-            if (dnInitCount == 0) {
-                dnL0 = dnL1 = dnL2 = curL;
-                dnR0 = dnR1 = dnR2 = curR;
-                dnInitCount = 1;
-            }
-            while (downPhase < 1.0) {
-                float a = (float) downPhase;
-                float outL = catmullRom(dnL0, dnL1, dnL2, curL, a);
-                float outR = catmullRom(dnR0, dnR1, dnR2, curR, a);
-                short sL = floatToS16(outL);
-                short sR = floatToS16(outR);
+
+            dnHistL[dnHistPos] = curL;
+            dnHistL[dnHistPos + RESAMP_TAPS] = curL;
+            dnHistR[dnHistPos] = curR;
+            dnHistR[dnHistPos + RESAMP_TAPS] = curR;
+            dnHistPos = (dnHistPos + 1) & RESAMP_MASK;
+
+            while (dnPhaseInt < RESAMP_M_UP) {
+                int cBase = dnPhaseInt * RESAMP_TAPS;
+                float sumL = 0f;
+                float sumR = 0f;
+                for (int k = 0; k < RESAMP_TAPS; k++) {
+                    float c = dnCoeffs[cBase + k];
+                    sumL += dnHistL[dnHistPos + k] * c;
+                    sumR += dnHistR[dnHistPos + k] * c;
+                }
+                short sL = floatToS16(sumL);
+                short sR = floatToS16(sumR);
                 outQueue[outQueueTail++] = (byte) (sL & 0xFF);
                 outQueue[outQueueTail++] = (byte) ((sL >> 8) & 0xFF);
                 outQueue[outQueueTail++] = (byte) (sR & 0xFF);
                 outQueue[outQueueTail++] = (byte) ((sR >> 8) & 0xFF);
-                downPhase += step48Per44;
+                dnPhaseInt += RESAMP_L_UP;
             }
-            downPhase -= 1.0;
-            dnL0 = dnL1; dnL1 = dnL2; dnL2 = curL;
-            dnR0 = dnR1; dnR1 = dnR2; dnR2 = curR;
+            dnPhaseInt -= RESAMP_M_UP;
         }
-    }
-
-    private static float catmullRom(float y0, float y1, float y2, float y3, float t) {
-        float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
-        float a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-        float a2 = -0.5f * y0 + 0.5f * y2;
-        return ((a0 * t + a1) * t + a2) * t + y1;
     }
 
     private void ensureOutQueueCapacity(int extraBytes) {
@@ -860,10 +900,9 @@ public class KaraokeVocalSeparator {
     }
 
     /**
-     * Band-SCNet single-lane Accompaniment ISTFT synthesis with stereo-linked Wiener vocal-bleed suppression:
-     * sums groups 1+2+3 (drums+bass+other, 10.77 dB Inst SDR) and applies a smooth stereo-linked Wiener
-     * mask using group 0 (vocals) in the 140 Hz - 8.9 kHz band to suppress residual vocal/reverb bleed
-     * without punching holes in drums, bass, or stereo imaging.
+     * Band-SCNet single-lane Accompaniment ISTFT synthesis:
+     * sums groups 1+2+3 (drums + bass + other) directly in the spectral domain without
+     * non-linear per-bin masking, preserving full instrumental clarity and stereo definition.
      */
     private void synthesizeAccompIstft(float[] tensorIn, float[] accompOut) {
         final int outStride = FRAMES * PLANES_OUT; // 128
@@ -881,43 +920,18 @@ public class KaraokeVocalSeparator {
             }
         }
 
-        // 2. Inverse FFT of 8 predicted accompaniment frames (groups 1+2+3 + Wiener bleed suppression)
+        // 2. Inverse FFT of 8 predicted accompaniment frames (pure groups 1+2+3)
         for (int t = 0; t < FRAMES; t++) {
             int dstStart = (t + 3) * HOP;
             int framePlane = t * PLANES_OUT;
 
             for (int k = 0; k < BINS; k++) {
                 int base = k * outStride + framePlane;
-                // Group 0: vocals (L_re, L_im, R_re, R_im)
-                float vReL = tensorIn[base];
-                float vImL = tensorIn[base + 1];
-                float vReR = tensorIn[base + 2];
-                float vImR = tensorIn[base + 3];
-
-                // Groups 1 + 2 + 3: drums + bass + other = accompaniment
-                float aReL = tensorIn[base + 4] + tensorIn[base + 8] + tensorIn[base + 12];
-                float aImL = tensorIn[base + 5] + tensorIn[base + 9] + tensorIn[base + 13];
-                float aReR = tensorIn[base + 6] + tensorIn[base + 10] + tensorIn[base + 14];
-                float aImR = tensorIn[base + 7] + tensorIn[base + 11] + tensorIn[base + 15];
-
-                // Stereo-linked Wiener vocal-bleed suppression in vocal band (140 Hz - 8.9 kHz)
-                float bw = vocalBandWeight[k];
-                if (bw > 0f) {
-                    float aPow = aReL * aReL + aImL * aImL + aReR * aReR + aImR * aImR;
-                    float vPow = vReL * vReL + vImL * vImL + vReR * vReR + vImR * vImR;
-                    float w = aPow / (aPow + 0.55f * vPow + 1e-10f);
-                    if (w < 0.10f) w = 0.10f;
-                    float gain = 1.0f - bw * (1.0f - w);
-                    aReL *= gain;
-                    aImL *= gain;
-                    aReR *= gain;
-                    aImR *= gain;
-                }
-
-                fftRe[k] = aReL;
-                fftIm[k] = aImL;
-                fftReR[k] = aReR;
-                fftImR[k] = aImR;
+                // Groups 1 + 2 + 3: drums + bass + other = clean accompaniment
+                fftRe[k]  = tensorIn[base + 4] + tensorIn[base + 8]  + tensorIn[base + 12];
+                fftIm[k]  = tensorIn[base + 5] + tensorIn[base + 9]  + tensorIn[base + 13];
+                fftReR[k] = tensorIn[base + 6] + tensorIn[base + 10] + tensorIn[base + 14];
+                fftImR[k] = tensorIn[base + 7] + tensorIn[base + 11] + tensorIn[base + 15];
             }
 
             // Conjugate symmetry for real-valued inverse FFT (zero Nyquist bin)
