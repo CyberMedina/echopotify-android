@@ -86,8 +86,8 @@ public class MobileLibrespotEngine {
     private volatile boolean credentialsVerified = false;
 
     // Persistent native diagnostic ring buffer (survives WebView reloads & crashes)
-    private static final int DIAG_MAX_LINES = 300;
-    private static final long DIAG_MAX_FILE_BYTES = 120 * 1024L;
+    private static final int DIAG_MAX_LINES = 160;
+    private static final long DIAG_MAX_FILE_BYTES = 72 * 1024L;
     private final Object diagLock = new Object();
     private final java.util.ArrayDeque<String> diagRing = new java.util.ArrayDeque<>(DIAG_MAX_LINES + 4);
     private final File diagLogFile;

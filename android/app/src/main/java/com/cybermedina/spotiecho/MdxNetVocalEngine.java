@@ -160,6 +160,7 @@ public final class MdxNetVocalEngine {
     private final AtomicLong seekGeneration = new AtomicLong(0L);
     private volatile boolean active = false;
     private volatile boolean workerRunning = false;
+    private volatile boolean pendingSessionLoad = false;
     private Thread workerThread = null;
 
     private float[] inRing = null;
@@ -350,9 +351,23 @@ public final class MdxNetVocalEngine {
         File f = getModelFile(activeProfile);
         if (f.exists() && f.length() >= activeProfile.minBytes) {
             modelReady = true;
-            ioExecutor.execute(this::ensureSessionLoaded);
+            scheduleSessionLoadOnWorker();
         } else if (!downloading) {
             downloadModelAsync();
+        }
+    }
+
+    private void scheduleSessionLoadOnWorker() {
+        synchronized (sessionLock) {
+            if (ortSession != null && sessionReady) return;
+            pendingSessionLoad = true;
+            startWorkerIfNeededLocked();
+        }
+        ringLock.lock();
+        try {
+            workCond.signalAll();
+        } finally {
+            ringLock.unlock();
         }
     }
 
@@ -436,7 +451,7 @@ public final class MdxNetVocalEngine {
                 Log.i(TAG, "MDX-Net model downloaded: " + profile.fileName + " (" + downloaded + " bytes)");
                 notifyEvent("mdx_model_ready");
                 if (active) {
-                    ensureSessionLoaded();
+                    scheduleSessionLoadOnWorker();
                 }
             } catch (Throwable t) {
                 //noinspection ResultOfMethodCallIgnored
@@ -855,19 +870,29 @@ public final class MdxNetVocalEngine {
         } catch (Throwable ignored) { }
 
         while (workerRunning) {
+            if (pendingSessionLoad) {
+                pendingSessionLoad = false;
+                if (!sessionReady && !unavailable && !tooSlow) {
+                    ensureSessionLoaded();
+                }
+                continue;
+            }
+
             long myGen;
             long startFrame;
 
             ringLock.lock();
             try {
-                while (workerRunning && (!active || !sessionReady || (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES)) {
+                while (workerRunning && !pendingSessionLoad
+                    && (!active || !sessionReady || (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES)) {
                     try {
                         workCond.await(150L, TimeUnit.MILLISECONDS);
                     } catch (InterruptedException e) {
                         return;
                     }
                 }
-                if (!workerRunning || !active || !sessionReady) continue;
+                if (!workerRunning) break;
+                if (pendingSessionLoad || !active || !sessionReady) continue;
 
                 myGen = seekGeneration.get();
                 startFrame = inProcessedFrames;
@@ -1055,15 +1080,17 @@ public final class MdxNetVocalEngine {
                 workCond.signalAll();
             }
 
-            // 2. Priming wait: while chunk 0 is processing, let librespot fill up to MAX_BUFFER_AHEAD (~10.8s),
-            //    then wait cleanly on readyCond (never overflowing the 23.7s inRing!).
+            // 2. Priming wait: collect the first 5.92s chunk (CHUNK_SAMPLES) at decode speed,
+            //    then wait up to 5.0s for chunk 0 to complete on GPU/NPU. If chunk 0 still hasn't
+            //    finished, cleanly fall back to Band-SCNet instead of advancing stemReadFrames past 0.
             if (!primed) {
                 if (stemWriteFrames == 0L) {
-                    if ((inWriteFrames - stemReadFrames) < MAX_BUFFER_AHEAD) {
+                    if ((inWriteFrames - stemReadFrames) < CHUNK_SAMPLES) {
                         outLen[0] = 0;
                         return returnScratch;
                     }
-                    long waitDeadline = SystemClock.elapsedRealtime() + 2800L;
+                    workCond.signalAll();
+                    long waitDeadline = SystemClock.elapsedRealtime() + 5000L;
                     while (active && sessionReady && stemWriteFrames == 0L && !tooSlow && !unavailable) {
                         long rem = waitDeadline - SystemClock.elapsedRealtime();
                         if (rem <= 0L) break;
@@ -1074,13 +1101,19 @@ public final class MdxNetVocalEngine {
                             break;
                         }
                     }
-                    // Whether chunk 0 finished or timed out, mark primed so step 3 emits audio
-                    // (separated if available, raw ramp otherwise) and playback NEVER deadlocks in silence.
+                    if (stemWriteFrames == 0L) {
+                        tooSlow = true;
+                        lastError = "mdx_prime_timeout (" + activeProvider + ")";
+                        Log.w(TAG, "MDX-Net chunk 0 priming timed out (>5000ms); falling back to Band-SCNet");
+                        notifyEvent("mdx_fallback_slow");
+                        outLen[0] = alignedBytes;
+                        return input;
+                    }
                 }
                 primed = true;
             }
 
-            // 3. Emit exact same frame count as incoming chunk so lookahead cushion stays constant (~6-10s)
+            // 3. Emit exact same frame count as incoming chunk so lookahead cushion stays constant (~5.92s)
             long availIn = inWriteFrames - stemReadFrames;
             long availStem = stemWriteFrames - stemReadFrames;
             framesToEmit = (int) Math.min(inFrames, Math.max(0L, availIn));
@@ -1089,10 +1122,19 @@ public final class MdxNetVocalEngine {
             if (blendedFrames < framesToEmit) {
                 long now = SystemClock.elapsedRealtime();
                 if (starveSinceMs == 0L) starveSinceMs = now;
-                if ((now - starveSinceMs) < STARVE_HOLD_MS && (inWriteFrames - stemReadFrames) < MAX_BUFFER_AHEAD) {
-                    // Hold briefly so NPU finishes current chunk instead of pumping raw audio
+                long starvedMs = now - starveSinceMs;
+                if (starvedMs < STARVE_HOLD_MS && (inWriteFrames - stemReadFrames) < MAX_BUFFER_AHEAD) {
+                    // Hold briefly so GPU/NPU finishes current chunk instead of pumping raw audio
                     outLen[0] = 0;
                     return returnScratch;
+                }
+                if (starvedMs > 650L) {
+                    tooSlow = true;
+                    lastError = "mdx_starved_" + starvedMs + "ms (" + activeProvider + ")";
+                    Log.w(TAG, "MDX-Net stem ring starved for " + starvedMs + "ms; falling back to Band-SCNet");
+                    notifyEvent("mdx_fallback_slow");
+                    outLen[0] = alignedBytes;
+                    return input;
                 }
             } else {
                 starveSinceMs = 0L;
@@ -1134,17 +1176,12 @@ public final class MdxNetVocalEngine {
                 returnScratch[bi + 3] = (byte) ((sR >> 8) & 0xFF);
             }
 
-            // Underrun tail fallback (smooth ramp to raw audio)
+            // Underrun tail fallback: emit clean unmodified input audio (no per-packet sawtooth gain!)
             if (blendedFrames < framesToEmit) {
-                int missing = framesToEmit - blendedFrames;
-                float invMissing = 1.0f / (float) missing;
                 for (int i = blendedFrames; i < framesToEmit; i++) {
                     int idx = (int) (((readStart + i) & RING_MASK) * 2L);
-                    float ramp = (i - blendedFrames) * invMissing;
-                    float inL = inRing[idx];
-                    float inR = inRing[idx + 1];
-                    short sL = floatToS16(softClip(inL * (0.5f + 0.5f * ramp)));
-                    short sR = floatToS16(softClip(inR * (0.5f + 0.5f * ramp)));
+                    short sL = floatToS16(softClip(inRing[idx]));
+                    short sR = floatToS16(softClip(inRing[idx + 1]));
                     int bi = i * 4;
                     returnScratch[bi] = (byte) (sL & 0xFF);
                     returnScratch[bi + 1] = (byte) ((sL >> 8) & 0xFF);
