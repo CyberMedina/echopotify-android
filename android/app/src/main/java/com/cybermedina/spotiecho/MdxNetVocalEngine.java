@@ -606,45 +606,10 @@ public final class MdxNetVocalEngine {
                         }
                     }
                 } else if (!htpFp16Capable) {
-                    Log.i(TAG, "SoC " + detectedSoc + " is pre-V73 HTP; routing FP16 MDX-Net directly to Adreno QNN GPU");
-                }
-
-                // Path B: Adreno QNN GPU FP16 (primary path for Snapdragon 888 / 8 Gen 1 V68/V69 like Galaxy S22,
-                // and automatic fallback if HTP FP16 fails on V73+ devices).
-                // Note: QNN GPU runs FP16 models natively via OpenCL without quantization and does not use EP context caching.
-                if (session == null && hasGpu) {
-                    preloadQnnGpuLibraries(nativeLibDir);
-
-                    // B1: Strict Adreno GPU (no CPU fallback) — guarantees real hardware acceleration
-                    try {
-                        long t0 = SystemClock.elapsedRealtime();
-                        session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), gpuPath, false, false, null, false);
-                        provider = "qnn_gpu_strict";
-                        Log.i(TAG, "Initialized strict QNN GPU FP16 session for " + profile.id
-                            + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
-                    } catch (Throwable t) {
-                        String msg = shortErr(t);
-                        qnnErrors.append("gpu_strict:").append(msg).append("; ");
-                        Log.w(TAG, "Strict QNN GPU FP16 failed: " + msg);
-                    }
-
-                    // B2: Partitioned Adreno GPU (allows boundary FP32<->FP16 Cast ops on CPU;
-                    // protected by the >6000ms chunk-1 silent-CPU bailout in workerLoop)
-                    if (session == null) {
-                        try {
-                            long t0 = SystemClock.elapsedRealtime();
-                            session = createQnnSession(ortEnv, modelFile.getAbsolutePath(), gpuPath, false, true, null, false);
-                            provider = "qnn_gpu_mixed";
-                            Log.i(TAG, "Initialized partitioned QNN GPU FP16 session for " + profile.id
-                                + " in " + (SystemClock.elapsedRealtime() - t0) + "ms");
-                        } catch (Throwable t) {
-                            String msg = shortErr(t);
-                            qnnErrors.append("gpu_mixed:").append(msg);
-                            Log.w(TAG, "Partitioned QNN GPU FP16 failed: " + msg);
-                        }
-                    }
-                } else if (session == null && !hasGpu) {
-                    qnnErrors.append("missing_libQnnGpu");
+                    qnnErrors.append("htp_requires_v73_plus");
+                    Log.i(TAG, "SoC " + detectedSoc + " is pre-V73 HTP (QNN GPU disabled due to FP16 ConvTranspose interference); using Band-SCNet");
+                } else {
+                    qnnErrors.append("missing_libQnnHtp");
                 }
 
                 if (session == null) {
@@ -992,7 +957,7 @@ public final class MdxNetVocalEngine {
                     chunksProcessed, activeProfile.id, activeProvider, totalMs, stftMs, npuMs, istftMs, smoothedRtf,
                     inRms, stRms, nonFinite));
 
-                if (nonFinite > 16 || (inRms > 0.015f && (stRms > inRms * 3.5f || stRms < 0.0003f))) {
+                if (nonFinite > 16 || (inRms > 0.015f && (stRms > inRms * 1.18f || stRms < 0.0003f))) {
                     lastError = String.format(Locale.US,
                         "mdx_bad_output(in=%.4f,st=%.4f,nan=%d,%s)", inRms, stRms, nonFinite, activeProvider);
                     Log.w(TAG, "MDX-Net numerical sanity failed: " + lastError + "; falling back to Band-SCNet");
@@ -1292,22 +1257,10 @@ public final class MdxNetVocalEngine {
         String nativeLibDir = ctx.getApplicationInfo().nativeLibraryDir;
         if (nativeLibDir == null) return false;
         boolean hasHtpLib = new File(nativeLibDir, "libQnnHtp.so").exists();
-        boolean hasGpuLib = new File(nativeLibDir, "libQnnGpu.so").exists();
-        if (!hasHtpLib && !hasGpuLib) return false;
-
-        String lower = socInfo.toLowerCase(Locale.US);
-        boolean isQcom = lower.contains("qcom") || lower.contains("qualcomm")
-            || lower.contains("qti") || HTP_SOC_PATTERN.matcher(socInfo).find()
-            || lower.contains("taro") || lower.contains("kalama") || lower.contains("pineapple")
-            || lower.contains("sun") || lower.contains("lahaina");
-        if (!isQcom) return false;
-        // Require either a known HTP part number (SM8350..SM8975, SM7325..SM7675, etc.) or known codename
-        return HTP_SOC_PATTERN.matcher(socInfo).find()
-            || lower.contains("taro")       // SM8450 Snapdragon 8 Gen 1 (Galaxy S22!)
-            || lower.contains("kalama")     // SM8550 Snapdragon 8 Gen 2
-            || lower.contains("pineapple")  // SM8650 Snapdragon 8 Gen 3
-            || lower.contains("sun")        // SM8750 Snapdragon 8 Elite
-            || lower.contains("lahaina");   // SM8350 Snapdragon 888
+        if (!hasHtpLib) return false;
+        // Require Hexagon V73+ (Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite) for clean FP16 HTP execution;
+        // pre-V73 SoCs (e.g., SM8450 V69) use Band-SCNet directly without QNN GPU corruption or compile delay.
+        return isHtpFp16CapableSoc(socInfo);
     }
 
     private static String getSystemProperty(String key) {
